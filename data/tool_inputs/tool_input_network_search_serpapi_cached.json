@@ -1,0 +1,7 @@
+{
+  "query": "Agent tool calling",
+  "top_k": 2,
+  "provider": "serpapi",
+  "timeout": 12,
+  "safe_search": true
+}

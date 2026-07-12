@@ -1,0 +1,15 @@
+{
+  "tool_calls": [
+    {
+      "id": "call_001",
+      "name": "network_search",
+      "args": {
+        "query": "Agent tool calling",
+        "top_k": 2,
+        "provider": "mock",
+        "timeout": 5,
+        "safe_search": true
+      }
+    }
+  ]
+}
