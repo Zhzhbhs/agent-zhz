@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title>Agent 工作台</title>
+    <link rel="stylesheet" href="/styles.css?v=20260712.2" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar" id="sidebar">
+        <div class="brand-row">
+          <div class="brand-mark">A</div>
+          <div>
+            <div class="brand-name">Agent 工作台</div>
+            <div class="brand-caption">Qwen · Search DPO</div>
+          </div>
+          <button class="icon-button mobile-only" id="closeSidebar" aria-label="关闭侧栏">×</button>
+        </div>
+
+        <button class="new-chat-button" id="newChatButton">
+          <span class="new-chat-icon">＋</span>
+          <span>新建对话</span>
+        </button>
+
+        <div class="history-label">历史记录</div>
+        <nav class="history-list" id="historyList" aria-label="历史对话"></nav>
+
+        <div class="sidebar-footer">
+          <button class="sidebar-info-button" id="skillsButton">
+            <span class="status-dot"></span>
+            <span><strong id="skillCount">9 个 Skills</strong><small>查看工具能力</small></span>
+            <span class="chevron">›</span>
+          </button>
+          <div class="model-card">
+            <span class="model-icon">Q</span>
+            <span><strong>搜索增强千问</strong><small id="providerLabel">SerpApi · 长期记忆开启</small></span>
+          </div>
+        </div>
+      </aside>
+
+      <div class="sidebar-scrim" id="sidebarScrim"></div>
+
+      <main class="chat-panel">
+        <header class="topbar">
+          <button class="icon-button mobile-only" id="openSidebar" aria-label="打开侧栏">☰</button>
+          <div class="topbar-title-wrap">
+            <h1 id="conversationTitle">新对话</h1>
+            <div class="runtime-status"><span class="online-dot"></span><span id="runtimeLabel">正在连接本地 Agent</span></div>
+          </div>
+          <button class="details-button" id="detailsButton">运行详情</button>
+        </header>
+
+        <section class="message-scroll" id="messageScroll">
+          <div class="welcome" id="welcomeView">
+            <div class="welcome-orb"><span>A</span></div>
+            <p class="eyebrow">LOCAL AGENT · QWEN3.5-4B</p>
+            <h2>今天想让 Agent 做什么？</h2>
+            <p class="welcome-copy">搜索实时信息、读取本地文档、分析表格，或直接测试任意 Skill。每一轮都保留可追溯的内部证据。</p>
+            <div class="suggestion-grid">
+              <button class="suggestion" data-prompt="请联网搜索 Python 当前最新稳定版本，并引用来源标题和 URL。">
+                <span class="suggestion-icon coral">⌁</span><strong>联网搜索</strong><small>搜索最新信息并引用来源</small>
+              </button>
+              <button class="suggestion" data-prompt="请读取本地文件 docs/agent_intro.txt，并总结三个要点。">
+                <span class="suggestion-icon blue">▤</span><strong>读取文档</strong><small>查看本地文件并生成摘要</small>
+              </button>
+              <button class="suggestion" data-prompt="请分析本地表格 tables/results.csv，给出行列数量和数值统计。">
+                <span class="suggestion-icon green">▦</span><strong>分析表格</strong><small>调用工具生成结构化统计</small>
+              </button>
+              <button class="suggestion" data-prompt="请使用 calculator 计算 23*17+9，并解释结果。">
+                <span class="suggestion-icon violet">∑</span><strong>调用工具</strong><small>验证 Agent 工具调用闭环</small>
+              </button>
+            </div>
+          </div>
+          <div class="message-list" id="messageList"></div>
+        </section>
+
+        <div class="composer-area">
+          <form class="composer" id="composerForm">
+            <textarea id="messageInput" rows="1" maxlength="12000" placeholder="给 Agent 发送消息…" aria-label="消息输入"></textarea>
+            <button type="submit" class="send-button" id="sendButton" aria-label="发送消息">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m0 0-6 6m6-6 6 6" /></svg>
+            </button>
+          </form>
+          <p class="composer-hint">Enter 发送 · Shift + Enter 换行 · 回答由本地模型生成，请核对重要信息</p>
+        </div>
+      </main>
+    </div>
+
+    <dialog class="skills-dialog" id="skillsDialog">
+      <div class="dialog-header">
+        <div><p class="eyebrow">B2 / B3 TOOL LAYER</p><h3>Agent Skills</h3></div>
+        <button class="icon-button" id="closeSkills" aria-label="关闭">×</button>
+      </div>
+      <p class="dialog-copy">当前会话向搜索 DPO 模型暴露的全部工具。点击聊天中的“内部证据”可查看每轮实际调用。</p>
+      <div class="skills-grid" id="skillsGrid"></div>
+    </dialog>
+
+    <script src="/app.js?v=20260712.2" defer></script>
+  </body>
+</html>
