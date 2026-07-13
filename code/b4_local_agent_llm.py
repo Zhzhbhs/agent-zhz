@@ -84,6 +84,7 @@ def _looks_like_network_search_request(text: str) -> bool:
         "\u65b0\u95fb",              # news
         "web search",
         "internet search",
+        "network_search",
         "online",
         "latest",
         "news",
@@ -112,6 +113,14 @@ def _make_network_search_ai_message(query: str) -> dict:
             }
         ],
     )
+
+
+def _extract_arithmetic_expression(text: str) -> str | None:
+    candidates = re.findall(r"[(\s]*[0-9][0-9\s()+\-*/%.]*[0-9)]", text)
+    candidates = [candidate.strip() for candidate in candidates if any(op in candidate for op in "+-*/%")]
+    if not candidates:
+        return None
+    return max(candidates, key=len)
 
 
 def _current_user_and_followups(messages: list[dict]) -> tuple[str, list[dict]]:
@@ -233,6 +242,18 @@ def _mock_generate(messages: list[dict], tools_schema: list[dict] | None = None)
         routed = _route_network_search_request(messages, tools_schema)
         if routed is not None:
             return routed
+        expression = _extract_arithmetic_expression(str(current_user))
+        if expression and _tool_available(tools_schema, "calculator"):
+            return make_ai_message(
+                "",
+                [
+                    {
+                        "id": "call_001",
+                        "name": "calculator",
+                        "args": {"expression": expression},
+                    }
+                ],
+            )
         path_match = re.search(r"docs/[A-Za-z0-9_.\-/]+", current_user)
         target_path = path_match.group(0) if path_match else "docs/agent_intro.txt"
         return make_ai_message(
@@ -252,6 +273,8 @@ def _mock_generate(messages: list[dict], tools_schema: list[dict] | None = None)
         detail = error.get("message", "unknown tool error") if isinstance(error, dict) else str(error)
         return make_ai_message(f"Tool call failed: {detail}", [])
     output = result.get("output") or {}
+    if result.get("skill_name") == "calculator" and isinstance(output, dict):
+        return make_ai_message(f"计算结果是 {output.get('result')}。", [])
     if result.get("skill_name") == "network_search" and isinstance(output, dict):
         rows = []
         for index, item in enumerate(output.get("results", [])[:3], 1):
@@ -304,7 +327,7 @@ def _parse_json_with_backtick_tail(raw_text: str, original_error: json.JSONDecod
     except json.JSONDecodeError:
         raise original_error
     trailing = text[end_index:].strip()
-    if trailing and set(trailing) <= {"`"}:
+    if trailing and set(trailing) <= {"`", '"'}:
         return candidate
     if trailing and re.fullmatch(
         r"(?:`{3}(?:json)?|</?(?:tool_response|tool_call|response)>|\s)*",
@@ -433,7 +456,7 @@ def _load_model_bundle(
         str(model_path),
         local_files_only=local_only,
         trust_remote_code=trust_remote_code,
-        dtype=dtype,
+        torch_dtype=dtype,
         device_map=device_map,
         max_memory=max_memory,
     )
