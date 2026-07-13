@@ -44,6 +44,36 @@ def _tool_names(trace: dict) -> list[str]:
     return names
 
 
+def _reflection_summaries(trace: dict) -> list[dict]:
+    summaries = []
+    for record in trace.get("reflections", []):
+        if not isinstance(record, dict):
+            continue
+        reflection = record.get("reflection")
+        failure = record.get("failure_event")
+        if not isinstance(reflection, dict):
+            continue
+        failure = failure if isinstance(failure, dict) else {}
+        next_action = reflection.get("next_action")
+        next_action = next_action if isinstance(next_action, dict) else {}
+        hints = next_action.get("required_args_hint")
+        summaries.append(
+            {
+                "failure_type": reflection.get("failure_type") or failure.get("failure_type") or "UNKNOWN",
+                "message": failure.get("message", ""),
+                "root_cause": reflection.get("root_cause", ""),
+                "repair_strategy": reflection.get("repair_strategy", ""),
+                "next_action": {
+                    "type": next_action.get("type", ""),
+                    "preferred_tool": next_action.get("preferred_tool"),
+                    "required_args_hint": hints if isinstance(hints, dict) else {},
+                },
+                "enforced": bool(record.get("enforced", False)),
+            }
+        )
+    return summaries
+
+
 class AgentWebState:
     def __init__(self, args: argparse.Namespace) -> None:
         self.project_root = Path(args.project_root).resolve()
@@ -197,6 +227,8 @@ class AgentWebState:
                 "toolset": self.toolset,
                 "max_turns": self.max_turns,
                 "save_memory": self.save_memory,
+                "reflection_enabled": True,
+                "max_reflection_retries": 1,
             }
             runtime_path = turn_dir / "runtime_input.json"
             write_json(runtime_input, runtime_path)
@@ -214,6 +246,7 @@ class AgentWebState:
                 answer = str(result.get("final_answer", "")).strip()
                 trace = read_json(turn_dir / "trace.json")
                 tool_names = _tool_names(trace)
+                reflections = _reflection_summaries(trace)
                 status = str(result.get("status", "unknown"))
 
                 record = {
@@ -256,6 +289,8 @@ class AgentWebState:
                     "timestamp": now_iso(),
                     "status": status,
                     "tools": tool_names,
+                    "reflections": reflections,
+                    "reflection_count": len(reflections),
                     "elapsed_ms": result.get("elapsed_ms"),
                     "memory": {
                         "auto_recalled_ids": list(
@@ -301,6 +336,7 @@ class AgentWebState:
             "skill_count": len(self.tools_schema),
             "timezone": self.timezone_name,
             "long_term_memory": self.long_term_memory,
+            "reflection_enabled": True,
         }
 
 

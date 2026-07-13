@@ -2,9 +2,18 @@
 
 本项目实现 B1–B5 本地 Agent 全链路，并提供 Qwen3.5-4B + Search DPO、9 个 Skill、SerpApi 网络搜索、工具执行轨迹、可视化对话和跨会话长期记忆。
 
+GitHub 仓库仅包含可复现的核心源码、配置、样例数据、文档和测试。基础模型、
+训练后的 adapter、运行输出和长期记忆不在仓库中，详见
+[`MODEL_ARTIFACTS.md`](MODEL_ARTIFACTS.md)。
+
 完整的启动方法、界面操作、每个 Skill 的演示例子、输出目录与清理说明，请阅读：
 
 ## [PROJECT_USAGE.md](PROJECT_USAGE.md)
+
+B4 失败反思与二次决策功能说明：[`docs/B4_REFLECTION.md`](docs/B4_REFLECTION.md)
+
+SerpApi 配置请复制 `.agent_search_env.example` 为 `.agent_search_env`，再填写真实
+API Key；`.agent_search_env` 已被 Git 忽略。
 
 最常用的网页启动命令：
 

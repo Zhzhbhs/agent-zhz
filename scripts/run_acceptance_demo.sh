@@ -3,8 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-UTILITY_PYTHON="${AGENT_UTILITY_PYTHON:-$PROJECT_ROOT/.venv-agent/bin/python}"
 MODEL_PYTHON="${AGENT_MODEL_PYTHON:-/data/shixun/Anaconda3/envs/agent/bin/python}"
+UTILITY_PYTHON="${AGENT_UTILITY_PYTHON:-$MODEL_PYTHON}"
 GPU_INDEX="${1:-${CUDA_VISIBLE_DEVICES:-0}}"
 
 if [[ -f "$PROJECT_ROOT/.agent_search_env" ]]; then

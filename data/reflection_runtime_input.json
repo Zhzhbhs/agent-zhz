@@ -1,0 +1,12 @@
+{
+  "conversation_id": "reflection_demo_001",
+  "user_input": "Read docs/definitely_missing_agent_intro.txt and summarize it.",
+  "system_prompt_path": "../prompts/local_tool_agent.txt",
+  "selected_memory_ids": [],
+  "use_global_memory": false,
+  "toolset": "basic_tools",
+  "max_turns": 3,
+  "save_memory": "none",
+  "reflection_enabled": true,
+  "max_reflection_retries": 1
+}

@@ -107,6 +107,93 @@ function evidenceNode(artifacts = {}) {
   return details;
 }
 
+function reflectionNode(reflections = []) {
+  if (!Array.isArray(reflections) || !reflections.length) return null;
+  const details = document.createElement("details");
+  details.className = "reflection-panel";
+  details.open = true;
+  const summary = document.createElement("summary");
+  const icon = document.createElement("span");
+  icon.className = "reflection-icon";
+  icon.textContent = "↻";
+  const title = document.createElement("strong");
+  title.textContent = `失败反思与修复 · ${reflections.length} 次`;
+  const hint = document.createElement("span");
+  hint.className = "reflection-toggle-hint";
+  hint.textContent = "展开 / 收起";
+  summary.append(icon, title, hint);
+
+  const list = document.createElement("div");
+  list.className = "reflection-list";
+  reflections.forEach((reflection, index) => {
+    const card = document.createElement("section");
+    card.className = "reflection-card";
+    const header = document.createElement("div");
+    header.className = "reflection-card-header";
+    const step = document.createElement("span");
+    step.textContent = `Reflection ${index + 1}`;
+    const failure = document.createElement("span");
+    failure.className = "reflection-failure";
+    failure.textContent = reflection.failure_type || "UNKNOWN";
+    header.append(step, failure);
+    if (reflection.enforced) {
+      const enforced = document.createElement("span");
+      enforced.className = "reflection-enforced";
+      enforced.textContent = "已约束二次决策";
+      header.append(enforced);
+    }
+    card.append(header);
+
+    const fields = [
+      ["错误信息", reflection.message],
+      ["根因", reflection.root_cause],
+      ["修复策略", reflection.repair_strategy],
+    ];
+    for (const [label, value] of fields) {
+      if (!value) continue;
+      const row = document.createElement("div");
+      row.className = "reflection-field";
+      const key = document.createElement("span");
+      key.textContent = label;
+      const text = document.createElement("p");
+      text.textContent = value;
+      row.append(key, text);
+      card.append(row);
+    }
+
+    const action = reflection.next_action || {};
+    if (action.type || action.preferred_tool) {
+      const row = document.createElement("div");
+      row.className = "reflection-action";
+      const label = document.createElement("span");
+      label.textContent = "下一步";
+      row.append(label);
+      if (action.type) {
+        const chip = document.createElement("code");
+        chip.textContent = action.type;
+        row.append(chip);
+      }
+      if (action.preferred_tool) {
+        const tool = document.createElement("code");
+        tool.className = "preferred-tool";
+        tool.textContent = action.preferred_tool;
+        row.append(tool);
+      }
+      card.append(row);
+    }
+    const args = action.required_args_hint || {};
+    if (Object.keys(args).length) {
+      const argsBlock = document.createElement("pre");
+      argsBlock.className = "reflection-args";
+      argsBlock.textContent = JSON.stringify(args, null, 2);
+      card.append(argsBlock);
+    }
+    list.append(card);
+  });
+  details.append(summary, list);
+  return details;
+}
+
 function messageNode(message, thinking = false) {
   const row = document.createElement("article");
   row.className = `message-row ${message.role}${thinking ? " thinking" : ""}`;
@@ -140,6 +227,12 @@ function messageNode(message, thinking = false) {
       chip.textContent = `⌘ ${tool}`;
       meta.append(chip);
     }
+    if ((message.reflections || []).length) {
+      const chip = document.createElement("span");
+      chip.className = "tool-chip reflection-chip";
+      chip.textContent = `↻ ${message.reflections.length} 次反思修复`;
+      meta.append(chip);
+    }
     if (message.status && message.status !== "success") {
       const chip = document.createElement("span");
       chip.className = "tool-chip error-chip";
@@ -147,6 +240,8 @@ function messageNode(message, thinking = false) {
       meta.append(chip);
     }
     if (meta.childNodes.length) main.append(meta);
+    const reflection = reflectionNode(message.reflections);
+    if (reflection) main.append(reflection);
     const evidence = evidenceNode(message.artifacts);
     if (evidence) main.append(evidence);
   }
