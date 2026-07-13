@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import json
+import re
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -80,6 +82,13 @@ def _validate_runtime_input(payload: dict) -> dict:
         max_chars = payload["history_summary_max_chars"]
         if not isinstance(max_chars, int) or isinstance(max_chars, bool) or max_chars < 200:
             raise ValueError("history_summary_max_chars must be an integer >= 200")
+    payload.setdefault("reflection_enabled", True)
+    payload.setdefault("max_reflection_retries", 1)
+    if not isinstance(payload["reflection_enabled"], bool):
+        raise ValueError("reflection_enabled must be boolean")
+    retries = payload["max_reflection_retries"]
+    if not isinstance(retries, int) or isinstance(retries, bool) or retries < 0 or retries > 5:
+        raise ValueError("max_reflection_retries must be an integer between 0 and 5")
     return payload
 
 
@@ -166,6 +175,97 @@ def generate_ai_message(*args, **kwargs) -> dict:
     return b4_generate_ai_message(*args, **kwargs)
 
 
+def generate_with_reflection(*args, **kwargs) -> dict:
+    """Lazy B4 reflection proxy, kept separate for test injection."""
+    from b4_local_agent_llm import generate_with_reflection as b4_generate_with_reflection
+
+    return b4_generate_with_reflection(*args, **kwargs)
+
+
+def _decode_tool_content(message: dict) -> dict:
+    content = message.get("content")
+    if isinstance(content, dict):
+        return content
+    if isinstance(content, str):
+        try:
+            decoded = json.loads(content)
+            return decoded if isinstance(decoded, dict) else {"raw": decoded}
+        except json.JSONDecodeError:
+            return {"raw": content}
+    return {"raw": content}
+
+
+def detect_tool_failure(
+    ai_message: dict,
+    tool_messages: list[dict],
+    retry_count: int = 1,
+) -> dict:
+    calls_by_id = {
+        call.get("id"): call
+        for call in ai_message.get("tool_calls", [])
+        if isinstance(call, dict)
+    }
+    schema_codes = {"TOOL_CALL_INVALID", "TOOL_NOT_FOUND", "SCHEMA_INVALID", "SCHEMA_VALIDATION_FAILED"}
+    for message in tool_messages:
+        content = _decode_tool_content(message)
+        failed = message.get("status") == "error" or content.get("status") == "error" or content.get("ok") is False
+        if not failed:
+            continue
+        error = content.get("error") if isinstance(content.get("error"), dict) else content
+        code = str(error.get("code") or error.get("error_type") or "")
+        failure_type = "TOOL_SCHEMA_ERROR" if code in schema_codes else "TOOL_EXEC_ERROR"
+        call = calls_by_id.get(message.get("tool_call_id"), {})
+        error_message = str(error.get("message") or error.get("error_message") or "Tool execution failed.")
+        return {
+            "failed": True,
+            "failure_type": failure_type,
+            "message": error_message,
+            "evidence": {
+                "tool_name": call.get("name", message.get("name")),
+                "args": call.get("args", content.get("input", {})),
+                "tool_message": message,
+                "tool_error": error,
+            },
+            "retry_count": retry_count,
+        }
+    return {"failed": False}
+
+
+def detect_premature_answer(user_input: str, ai_message: dict, tools_schema: list[dict]) -> dict:
+    if ai_message.get("tool_calls"):
+        return {"failed": False}
+    names = {
+        item.get("function", {}).get("name")
+        for item in tools_schema
+        if isinstance(item, dict)
+    }
+    lowered = user_input.casefold()
+    path_like = bool(re.search(r"(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+", user_input))
+    requested_tool = None
+    if "file_reader" in names and path_like and any(marker in lowered for marker in ("read", "summar", "读取", "阅读", "总结")):
+        requested_tool = "file_reader"
+    elif "table_analyzer" in names and any(marker in lowered for marker in ("csv", "tsv", "table", "表格")):
+        requested_tool = "table_analyzer"
+    elif "calculator" in names and any(marker in lowered for marker in ("calculate", "calculator", "计算")):
+        requested_tool = "calculator"
+    elif "local_file_search" in names and any(marker in lowered for marker in ("search file", "find file", "搜索文件", "查找文件")):
+        requested_tool = "local_file_search"
+    if requested_tool is None:
+        return {"failed": False}
+    return {
+        "failed": True,
+        "failure_type": "PREMATURE_ANSWER",
+        "message": f"The request requires {requested_tool}, but B4 answered without a tool call.",
+        "evidence": {"user_input": user_input, "ai_message": ai_message, "required_tool": requested_tool},
+        "retry_count": 1,
+    }
+
+
+def _current_turn_has_tool_message(messages: list[dict]) -> bool:
+    last_user = max((index for index, message in enumerate(messages) if message.get("role") == "user"), default=-1)
+    return any(message.get("role") == "tool" for message in messages[last_user + 1 :])
+
+
 def _load_fixture_inputs(input_file: Path, runtime: dict) -> dict:
     fixtures = runtime["fixtures"]
     selected_memory = read_json(resolve_from_file(fixtures["selected_memory_path"], input_file))
@@ -240,6 +340,12 @@ def run_agent(
         active_user_turn_index = state.get("active_user_turn_index")
         pending_tool_calls = state.get("pending_tool_calls", [])
         pending_turn = state.get("pending_turn")
+        pending_failure_event = state.get("pending_failure_event")
+        pending_last_ai_message = state.get("pending_last_ai_message")
+        reflection_retry_count = state.get("reflection_retry_count", 0)
+        reflections = state.get("reflections", [])
+        runtime.setdefault("reflection_enabled", True)
+        runtime.setdefault("max_reflection_retries", 1)
         if execution_mode == "fixture":
             fixture_data = _load_fixture_inputs(input_file, runtime)
         else:
@@ -306,6 +412,10 @@ def run_agent(
         active_user_turn_index = None
         pending_tool_calls = []
         pending_turn = None
+        pending_failure_event = None
+        pending_last_ai_message = None
+        reflection_retry_count = 0
+        reflections = []
         if selected_memory.get("status") in {"partial", "error"}:
             warnings.append("memory selection completed with errors")
 
@@ -332,6 +442,10 @@ def run_agent(
                 "active_user_turn_index": active_user_turn_index,
                 "pending_tool_calls": pending_tool_calls,
                 "pending_turn": pending_turn,
+                "pending_failure_event": pending_failure_event,
+                "pending_last_ai_message": pending_last_ai_message,
+                "reflection_retry_count": reflection_retry_count,
+                "reflections": reflections,
                 "updated_at": now_iso(),
             },
         )
@@ -369,6 +483,9 @@ def run_agent(
                     raise ValueError("checkpoint has pending tool calls but no pending turn")
             else:
                 llm_calls += 1
+                reflection_context = pending_failure_event
+                reflection = None
+                reflection_enforced = False
                 if execution_mode == "fixture":
                     if llm_calls > len(fixture_data["ai_messages"]):
                         raise ValueError("fixture AIMessage sequence ended before a final answer")
@@ -376,19 +493,43 @@ def run_agent(
                     llm_status = "success"
                     llm_error = None
                 else:
-                    llm_result = generate_ai_message(
-                        str(model_file),
-                        messages,
-                        tools_schema,
-                        mode,
-                        str(output_dir / "llm_calls"),
-                        f"llm_call_{llm_calls:03d}",
-                    )
+                    if isinstance(reflection_context, dict):
+                        llm_result = generate_with_reflection(
+                            str(model_file),
+                            messages,
+                            tools_schema,
+                            reflection_context,
+                            pending_last_ai_message,
+                            mode,
+                            str(output_dir / "llm_calls"),
+                            f"llm_call_{llm_calls:03d}",
+                        )
+                    else:
+                        llm_result = generate_ai_message(
+                            str(model_file),
+                            messages,
+                            tools_schema,
+                            mode,
+                            str(output_dir / "llm_calls"),
+                            f"llm_call_{llm_calls:03d}",
+                        )
                     if not isinstance(llm_result, dict) or not isinstance(llm_result.get("ai_message"), dict):
                         raise ValueError("B4 result must contain an ai_message object")
                     ai_message = llm_result["ai_message"]
                     llm_status = llm_result.get("status")
                     llm_error = llm_result.get("error")
+                    reflection = llm_result.get("reflection")
+                    reflection_enforced = bool(llm_result.get("reflection_enforced", False))
+                    if isinstance(reflection, dict):
+                        reflection_record = {
+                            "llm_call_index": llm_calls,
+                            "failure_event": reflection_context,
+                            "reflection": reflection,
+                            "enforced": reflection_enforced,
+                        }
+                        reflections.append(reflection_record)
+                pending_failure_event = None
+                pending_last_ai_message = None
                 messages.append(ai_message)
                 turn = {
                     "turn_index": llm_calls,
@@ -397,10 +538,32 @@ def run_agent(
                     "ai_message": ai_message,
                     "llm_status": llm_status,
                     "llm_error": llm_error,
+                    "failure_event": reflection_context,
+                    "reflection": reflection,
+                    "reflection_enforced": reflection_enforced,
                     "tool_messages": [],
                     "latency_ms": None,
                 }
                 if llm_status != "success":
+                    can_reflect = (
+                        execution_mode == "integrated"
+                        and runtime["reflection_enabled"]
+                        and reflection_retry_count < runtime["max_reflection_retries"]
+                    )
+                    if can_reflect:
+                        pending_failure_event = {
+                            "failed": True,
+                            "failure_type": "PARSE_ERROR",
+                            "message": "B4 output was not a valid standard AIMessage JSON object.",
+                            "evidence": {"ai_message": ai_message, "llm_error": llm_error},
+                            "retry_count": reflection_retry_count + 1,
+                        }
+                        pending_last_ai_message = ai_message
+                        reflection_retry_count += 1
+                        turn["latency_ms"] = round((perf_counter() - turn_start) * 1000, 3)
+                        turns.append(turn)
+                        save_state()
+                        continue
                     status = "llm_parse_error"
                     terminal_error = {
                         "type": "LLMParseError",
@@ -414,12 +577,35 @@ def run_agent(
                     break
                 tool_calls = ai_message.get("tool_calls", [])
                 if not tool_calls:
+                    premature = (
+                        {"failed": False}
+                        if _current_turn_has_tool_message(messages)
+                        else detect_premature_answer(current_user_turn["user_input"], ai_message, tools_schema)
+                    )
+                    can_reflect = (
+                        premature.get("failed")
+                        and execution_mode == "integrated"
+                        and runtime["reflection_enabled"]
+                        and reflection_retry_count < runtime["max_reflection_retries"]
+                    )
+                    if can_reflect:
+                        premature["retry_count"] = reflection_retry_count + 1
+                        pending_failure_event = premature
+                        pending_last_ai_message = ai_message
+                        reflection_retry_count += 1
+                        turn["latency_ms"] = round((perf_counter() - turn_start) * 1000, 3)
+                        turns.append(turn)
+                        save_state()
+                        continue
+                    if premature.get("failed"):
+                        warnings.append("premature answer detected after reflection retry budget was exhausted")
                     final_answer = ai_message["content"]
                     print(f"content: {final_answer}")
                     turn["latency_ms"] = round((perf_counter() - turn_start) * 1000, 3)
                     turns.append(turn)
                     next_user_turn_index += 1
                     active_user_turn_index = None
+                    reflection_retry_count = 0
                     save_state()
                     break
                 if tool_rounds >= runtime["max_turns"]:
@@ -456,6 +642,19 @@ def run_agent(
             turns.append(turn)
             pending_tool_calls = []
             pending_turn = None
+            failure_event = detect_tool_failure(turn["ai_message"], tool_messages, reflection_retry_count + 1)
+            can_reflect = (
+                failure_event.get("failed")
+                and execution_mode == "integrated"
+                and runtime["reflection_enabled"]
+                and reflection_retry_count < runtime["max_reflection_retries"]
+            )
+            if failure_event.get("failed"):
+                turn["detected_failure_event"] = failure_event
+            if can_reflect:
+                pending_failure_event = failure_event
+                pending_last_ai_message = turn["ai_message"]
+                reflection_retry_count += 1
             save_state()
 
     if status == "running":
@@ -475,6 +674,10 @@ def run_agent(
         "status": status,
         "toolset": runtime["toolset"],
         "max_turns": runtime["max_turns"],
+        "reflection_enabled": runtime["reflection_enabled"],
+        "max_reflection_retries": runtime["max_reflection_retries"],
+        "reflection_count": len(reflections),
+        "reflections": reflections,
         "user_turn_count": len(user_turns),
         "tool_rounds_used": tool_rounds,
         "llm_call_count": llm_calls,

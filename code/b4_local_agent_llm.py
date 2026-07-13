@@ -10,7 +10,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from common.io_utils import append_jsonl, read_json, read_yaml, write_json
+from common.io_utils import append_jsonl, read_json, read_text, read_yaml, write_json, write_text
 from common.logging_utils import now_iso
 from common.path_utils import resolve_cli_path, resolve_from_file
 from common.schemas import make_ai_message, validate_ai_message, validate_messages
@@ -18,6 +18,37 @@ from common.schemas import make_ai_message, validate_ai_message, validate_messag
 
 PARSE_ERROR_CONTENT = "模型输出解析失败，无法生成有效工具调用或最终回答。"
 _MODEL_CACHE: dict[tuple[str, ...], tuple[Any, Any]] = {}
+FAILURE_TYPES = {
+    "PARSE_ERROR",
+    "TOOL_SCHEMA_ERROR",
+    "TOOL_EXEC_ERROR",
+    "EMPTY_TOOL_RESULT",
+    "FINAL_VERIFY_ERROR",
+    "LOOP_STUCK",
+    "PREMATURE_ANSWER",
+}
+_REFLECTION_MARKER = "[B4_REFLECTION]"
+
+
+def safe_json_loads(text: str) -> dict[str, Any]:
+    """Parse a JSON object, tolerating a short prefix or a Markdown fence."""
+    if not isinstance(text, str):
+        raise TypeError("model output must be a string")
+    candidate = text.strip()
+    if candidate.startswith("```"):
+        candidate = re.sub(r"^```(?:json)?\s*", "", candidate, flags=re.IGNORECASE)
+        candidate = re.sub(r"\s*```$", "", candidate)
+    try:
+        payload = json.loads(candidate)
+    except json.JSONDecodeError:
+        decoder = json.JSONDecoder()
+        start = candidate.find("{")
+        if start < 0:
+            raise ValueError("Model output is not valid JSON.")
+        payload, _ = decoder.raw_decode(candidate[start:])
+    if not isinstance(payload, dict):
+        raise ValueError("Model output JSON must be an object.")
+    return payload
 
 
 def _load_model_config(model_config: str | Path) -> tuple[Path, dict]:
@@ -221,7 +252,55 @@ def _network_search_error_followup(messages: list[dict]) -> dict | None:
     return _network_search_followup(messages)
 
 
+def _reflection_from_messages(messages: list[dict]) -> dict[str, Any] | None:
+    for message in reversed(messages):
+        if message.get("role") != "system":
+            continue
+        content = str(message.get("content", ""))
+        if _REFLECTION_MARKER not in content:
+            continue
+        try:
+            return safe_json_loads(content.split(_REFLECTION_MARKER, 1)[1])
+        except Exception:
+            return None
+    return None
+
+
+def _tool_definition(tools_schema: list[dict] | None, name: str) -> dict[str, Any] | None:
+    for item in tools_schema or []:
+        function = item.get("function", {}) if isinstance(item, dict) else {}
+        if function.get("name") == name:
+            return function
+    return None
+
+
+def _decision_from_reflection(reflection: dict[str, Any], tools_schema: list[dict] | None) -> dict | None:
+    next_action = reflection.get("next_action")
+    if not isinstance(next_action, dict) or next_action.get("type") != "call_tool":
+        return None
+    preferred_tool = next_action.get("preferred_tool")
+    definition = _tool_definition(tools_schema, preferred_tool) if isinstance(preferred_tool, str) else None
+    if definition is None:
+        return None
+    hints = next_action.get("required_args_hint")
+    hints = hints if isinstance(hints, dict) else {}
+    parameters = definition.get("parameters", {})
+    properties = parameters.get("properties", {}) if isinstance(parameters, dict) else {}
+    args = {name: value for name, value in hints.items() if name in properties and value is not None}
+    if any(name not in args for name in parameters.get("required", [])):
+        return None
+    return make_ai_message(
+        "",
+        [{"id": "call_reflection_001", "name": preferred_tool, "args": args}],
+    )
+
+
 def _mock_generate(messages: list[dict], tools_schema: list[dict] | None = None) -> dict:
+    reflection = _reflection_from_messages(messages)
+    if reflection is not None:
+        repaired = _decision_from_reflection(reflection, tools_schema)
+        if repaired is not None:
+            return repaired
     last_user_index = 0
     for index, message in enumerate(messages):
         if message.get("role") == "user":
@@ -577,6 +656,71 @@ def _prompt_json_generate(
     }
 
 
+def _plain_text_generate(
+    config_path: Path,
+    config: dict,
+    system_prompt: str,
+    user_prompt: str,
+) -> tuple[str, dict[str, int]]:
+    """Run the configured local model without the AIMessage tool envelope."""
+    try:
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+    except ImportError as exc:
+        raise RuntimeError("reflection requires the local model runtime dependencies") from exc
+    model_config = config.get("model", {})
+    generation_config = config.get("generation", {})
+    reflection_config = config.get("reflection", {})
+    model_setting = model_config.get("model_name_or_path")
+    tokenizer_setting = model_config.get("tokenizer_name_or_path", model_setting)
+    if not isinstance(model_setting, str) or not isinstance(tokenizer_setting, str):
+        raise ValueError("model_name_or_path and tokenizer_name_or_path are required")
+    model_path = resolve_from_file(model_setting, config_path)
+    tokenizer_path = resolve_from_file(tokenizer_setting, config_path)
+    lora_setting = model_config.get("lora_adapter_path")
+    lora_path = resolve_from_file(lora_setting, config_path) if isinstance(lora_setting, str) and lora_setting.strip() else None
+    if not model_path.exists() or not tokenizer_path.exists():
+        raise FileNotFoundError(f"local model path does not exist: {model_path}")
+    tokenizer, model = _load_model_bundle(
+        AutoModelForCausalLM,
+        AutoTokenizer,
+        model_path,
+        tokenizer_path,
+        lora_path,
+        bool(model_config.get("local_files_only", True)),
+        bool(model_config.get("trust_remote_code", False)),
+        _dtype_value(torch, str(model_config.get("torch_dtype", "auto"))),
+        model_config.get("device_map", "auto"),
+        model_config.get("max_memory"),
+    )
+    prompt_messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+    inputs = tokenizer.apply_chat_template(
+        prompt_messages,
+        tokenize=True,
+        add_generation_prompt=True,
+        return_tensors="pt",
+        return_dict=True,
+        enable_thinking=False,
+    )
+    inputs = inputs.to(next(model.parameters()).device)
+    input_length = inputs["input_ids"].shape[-1]
+    options = {
+        "max_new_tokens": int(reflection_config.get("max_new_tokens", 512)),
+        "do_sample": bool(reflection_config.get("do_sample", False)),
+    }
+    with torch.no_grad():
+        generated = model.generate(**inputs, **options)
+    new_tokens = generated[0][input_length:]
+    return tokenizer.decode(new_tokens, skip_special_tokens=True), {
+        "input_tokens": int(input_length),
+        "output_tokens": int(new_tokens.shape[-1]),
+        "total_tokens": int(input_length + new_tokens.shape[-1]),
+    }
+
+
 def _native_message(message: dict[str, Any]) -> dict[str, Any]:
     """Convert the project AIMessage shape to the tokenizer's native shape."""
     converted = {"role": message["role"], "content": message.get("content", "")}
@@ -837,6 +981,256 @@ def generate_ai_message(
         "error": error,
         "usage": usage,
     }
+
+
+def _available_tool_names(tools_schema: list[dict]) -> list[str]:
+    return [
+        item.get("function", {}).get("name")
+        for item in tools_schema
+        if isinstance(item, dict) and isinstance(item.get("function", {}).get("name"), str)
+    ]
+
+
+def _latest_user_text(messages: list[dict]) -> str:
+    for message in reversed(messages):
+        if message.get("role") == "user":
+            return str(message.get("content", ""))
+    return ""
+
+
+def _fallback_reflection(
+    messages: list[dict],
+    tools_schema: list[dict],
+    failure_event: dict[str, Any],
+    parse_error: str | None = None,
+) -> dict[str, Any]:
+    failure_type = str(failure_event.get("failure_type", "PARSE_ERROR"))
+    evidence = failure_event.get("evidence") if isinstance(failure_event.get("evidence"), dict) else {}
+    tool_error = evidence.get("tool_error") if isinstance(evidence.get("tool_error"), dict) else {}
+    tool_name = evidence.get("tool_name")
+    args = evidence.get("args") if isinstance(evidence.get("args"), dict) else {}
+    error_code = str(tool_error.get("code") or tool_error.get("error_type") or "")
+    available = _available_tool_names(tools_schema)
+    user_text = _latest_user_text(messages)
+    next_action: dict[str, Any] = {
+        "type": "call_tool",
+        "preferred_tool": None,
+        "required_args_hint": {},
+        "avoid_repeating": ([{"tool_name": tool_name, "args": args}] if isinstance(tool_name, str) else []),
+    }
+    root_cause = str(failure_event.get("message") or "The previous decision failed.")
+    repair_strategy = "Choose a valid next action from the available tool schema and do not repeat the failed action."
+
+    path = args.get("path") if isinstance(args.get("path"), str) else None
+    if failure_type == "TOOL_EXEC_ERROR" and (
+        error_code in {"FILE_NOT_FOUND", "PATH_NOT_FOUND"} or "not found" in root_cause.casefold()
+    ) and "local_file_search" in available:
+        query = Path(path).stem if path else user_text
+        hints: dict[str, Any] = {"query": query or user_text}
+        if path and str(Path(path).parent) not in {"", "."}:
+            hints["root_dir"] = str(Path(path).parent).replace("\\", "/")
+        hints["top_k"] = 5
+        next_action.update({"preferred_tool": "local_file_search", "required_args_hint": hints})
+        root_cause = "The selected file path does not exist."
+        repair_strategy = "Search for the correct file path before attempting to read it again."
+    elif failure_type == "TOOL_SCHEMA_ERROR":
+        preferred = tool_name if isinstance(tool_name, str) and tool_name in available else None
+        failed_name = str(tool_name or "").casefold()
+        if preferred is None:
+            aliases = [
+                (("read", "reader"), "file_reader"),
+                (("search", "find"), "local_file_search"),
+                (("calc", "math"), "calculator"),
+                (("table", "csv"), "table_analyzer"),
+            ]
+            preferred = next(
+                (candidate for markers, candidate in aliases if candidate in available and any(m in failed_name for m in markers)),
+                None,
+            )
+        hints = dict(args)
+        definition = _tool_definition(tools_schema, preferred) if preferred else None
+        parameters = definition.get("parameters", {}) if isinstance(definition, dict) else {}
+        properties = parameters.get("properties", {}) if isinstance(parameters, dict) else {}
+        hints = {name: value for name, value in hints.items() if name in properties and value is not None}
+        path_match = re.search(r"(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+", user_text)
+        for required in parameters.get("required", []):
+            if required in hints:
+                continue
+            if required == "path" and path_match:
+                hints[required] = path_match.group(0)
+            elif required in {"query", "expression"} and user_text:
+                hints[required] = user_text
+        next_action.update({"preferred_tool": preferred, "required_args_hint": hints})
+        root_cause = "The previous tool call did not satisfy the declared schema."
+        repair_strategy = "Rebuild the tool arguments from the declared required fields and their JSON types."
+    elif failure_type == "PREMATURE_ANSWER":
+        path_match = re.search(r"(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+", user_text)
+        lowered = user_text.casefold()
+        if path_match and "file_reader" in available:
+            next_action.update(
+                {"preferred_tool": "file_reader", "required_args_hint": {"path": path_match.group(0), "max_chars": 4000}}
+            )
+        elif any(marker in lowered for marker in ("search", "find", "搜索", "查找")) and "local_file_search" in available:
+            next_action.update({"preferred_tool": "local_file_search", "required_args_hint": {"query": user_text, "top_k": 5}})
+        elif any(marker in lowered for marker in ("calculate", "计算")) and "calculator" in available:
+            next_action.update({"preferred_tool": "calculator", "required_args_hint": {"expression": user_text}})
+        root_cause = "The model answered before using an available tool required by the request."
+        repair_strategy = "Use the required tool first and answer only from its result."
+    elif failure_type == "PARSE_ERROR":
+        next_action["type"] = "call_tool" if available else "final_answer"
+        root_cause = "The previous model output was not a valid standard AIMessage JSON object."
+        repair_strategy = "Regenerate one valid AIMessage JSON object with no surrounding prose."
+
+    reflection = {
+        "failure_type": failure_type,
+        "root_cause": root_cause,
+        "repair_strategy": repair_strategy,
+        "next_action": next_action,
+        "constraints": [
+            "Do not invent tool results.",
+            "Use only tools listed in tools_schema.",
+            "Do not repeat the exact failed tool call.",
+        ],
+    }
+    if parse_error:
+        reflection["reflection_parse_error"] = parse_error
+    return reflection
+
+
+def _normalize_reflection(reflection: dict[str, Any], failure_event: dict[str, Any]) -> dict[str, Any]:
+    normalized = dict(reflection)
+    normalized["failure_type"] = str(failure_event.get("failure_type", normalized.get("failure_type", "PARSE_ERROR")))
+    for field in ("root_cause", "repair_strategy"):
+        if not isinstance(normalized.get(field), str) or not normalized[field].strip():
+            raise ValueError(f"reflection.{field} must be a non-empty string")
+    next_action = normalized.get("next_action")
+    if not isinstance(next_action, dict) or next_action.get("type") not in {"call_tool", "final_answer", "ask_user", "stop"}:
+        raise ValueError("reflection.next_action has an invalid type")
+    next_action.setdefault("preferred_tool", None)
+    next_action.setdefault("required_args_hint", {})
+    next_action.setdefault("avoid_repeating", [])
+    if not isinstance(next_action["required_args_hint"], dict) or not isinstance(next_action["avoid_repeating"], list):
+        raise ValueError("reflection.next_action fields have invalid types")
+    constraints = normalized.setdefault("constraints", [])
+    if not isinstance(constraints, list) or not all(isinstance(item, str) for item in constraints):
+        raise ValueError("reflection.constraints must be an array of strings")
+    return normalized
+
+
+def build_reflection_prompt(
+    messages: list[dict],
+    tools_schema: list[dict],
+    last_ai_message: dict[str, Any] | None,
+    failure_event: dict[str, Any],
+) -> str:
+    payload = {
+        "messages": messages,
+        "tools_schema": tools_schema,
+        "last_ai_message": last_ai_message,
+        "failure_event": failure_event,
+    }
+    return "Analyze this failure and output the reflection JSON now:\n" + json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def inject_reflection_message(messages: list[dict], reflection: dict[str, Any]) -> list[dict]:
+    content = (
+        "Previous attempt failed. Use this short reflection to improve the next decision.\n"
+        "Follow the reflection, do not repeat the failed action, and do not invent tool results.\n"
+        "If calling a tool, use only tools_schema. Output a standard AIMessage JSON.\n\n"
+        f"{_REFLECTION_MARKER}\n"
+        + json.dumps(reflection, ensure_ascii=False, indent=2)
+    )
+    reflected_messages = deepcopy(messages)
+    if reflected_messages and reflected_messages[0].get("role") == "system":
+        reflected_messages[0]["content"] = str(reflected_messages[0].get("content", "")) + "\n\n" + content
+    else:
+        reflected_messages.insert(0, {"role": "system", "content": content})
+    return reflected_messages
+
+
+def reflect_on_failure(
+    model_config: str,
+    messages: list[dict],
+    tools_schema: list[dict],
+    last_ai_message: dict[str, Any] | None,
+    failure_event: dict[str, Any],
+    mode: str = "prompt_json",
+    artifact_dir: str | None = None,
+    artifact_stem: str | None = None,
+) -> dict[str, Any]:
+    if not isinstance(failure_event, dict) or not failure_event.get("failed"):
+        raise ValueError("failure_event must describe a failed attempt")
+    if not isinstance(tools_schema, list):
+        raise ValueError("tools_schema must be an array")
+    config_path, config = _load_model_config(model_config)
+    prompt_path = Path(__file__).resolve().parent.parent / "prompts" / "reflection_prompt.txt"
+    system_prompt = read_text(prompt_path) if prompt_path.is_file() else (
+        "You are the reflection module of a local tool-using agent. Output short valid JSON only."
+    )
+    prompt = build_reflection_prompt(messages, tools_schema, last_ai_message, failure_event)
+    usage = None
+    if mode == "mock":
+        reflection = _fallback_reflection(messages, tools_schema, failure_event)
+        raw_output = json.dumps(reflection, ensure_ascii=False)
+    else:
+        raw_output, usage = _plain_text_generate(config_path, config, system_prompt, prompt)
+        try:
+            reflection = _normalize_reflection(safe_json_loads(raw_output), failure_event)
+        except Exception as exc:
+            reflection = _fallback_reflection(messages, tools_schema, failure_event, str(exc))
+    reflection = _normalize_reflection(reflection, failure_event)
+    if artifact_dir:
+        directory = Path(artifact_dir)
+        prefix = f"{artifact_stem}_" if artifact_stem else ""
+        write_text(raw_output, directory / f"{prefix}raw_reflection_output.txt")
+        write_json(reflection, directory / f"{prefix}reflection.json")
+    return {"reflection": reflection, "raw_output": raw_output, "usage": usage}
+
+
+def generate_with_reflection(
+    model_config: str,
+    messages: list[dict],
+    tools_schema: list[dict],
+    failure_event: dict[str, Any],
+    last_ai_message: dict[str, Any] | None = None,
+    mode: str = "prompt_json",
+    artifact_dir: str | None = None,
+    artifact_stem: str | None = None,
+) -> dict[str, Any]:
+    reflected = reflect_on_failure(
+        model_config,
+        messages,
+        tools_schema,
+        last_ai_message,
+        failure_event,
+        mode,
+        artifact_dir,
+        artifact_stem,
+    )
+    reflected_messages = inject_reflection_message(messages, reflected["reflection"])
+    result = generate_ai_message(
+        model_config,
+        reflected_messages,
+        tools_schema,
+        mode,
+        artifact_dir,
+        artifact_stem,
+    )
+    enforced = False
+    if not result["ai_message"].get("tool_calls"):
+        constrained_decision = _decision_from_reflection(reflected["reflection"], tools_schema)
+        if constrained_decision is not None:
+            result["ai_message"] = constrained_decision
+            result["status"] = "success"
+            result["error"] = None
+            enforced = True
+            if artifact_dir:
+                _, message_path, _ = _artifact_paths(artifact_dir, artifact_stem)
+                write_json(constrained_decision, message_path)
+    result["reflection"] = reflected["reflection"]
+    result["reflection_usage"] = reflected["usage"]
+    result["reflection_enforced"] = enforced
+    return result
 
 
 def build_parser() -> argparse.ArgumentParser:

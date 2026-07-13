@@ -16,6 +16,10 @@ generation:
   temperature: 0
   top_p: 1
 
+reflection:
+  max_new_tokens: 512
+  do_sample: false
+
 context:
   max_input_tokens: 4096
 
