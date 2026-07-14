@@ -39,8 +39,13 @@ def cleanup(project_root: Path, dry_run: bool, include_shared_transients: bool) 
     root = project_root.resolve()
     outputs_root = (root / "outputs").resolve()
     removed: list[str] = []
-    for directory_name in ("acceptance_demo", "web_chat"):
-        target = (outputs_root / directory_name).resolve()
+    for relative_name in (
+        "B1/acceptance_demo",
+        "B1/web_chat",
+        "acceptance_demo",  # legacy path retained for safe cleanup
+        "web_chat",  # legacy path retained for safe cleanup
+    ):
+        target = (outputs_root / relative_name).resolve()
         if not _inside(target, outputs_root) or target == outputs_root:
             raise RuntimeError(f"unsafe output path: {target}")
         _remove_path(target, dry_run, removed)

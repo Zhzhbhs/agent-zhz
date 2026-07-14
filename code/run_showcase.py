@@ -373,7 +373,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--llm_mode", choices=["mock", "prompt_json", "native_tools"], default="mock")
     parser.add_argument("--toolset", default="basic_tools")
     parser.add_argument("--max_turns", type=int, default=3)
-    parser.add_argument("--outdir", default="../outputs/showcase")
+    parser.add_argument("--outdir", default="../outputs/B1/showcase")
     return parser
 
 

@@ -34,7 +34,7 @@ cd /data/shixun/zhz/agent
   --memory_config configs/memory.yaml \
   --model_config configs/model.yaml \
   --llm_mode mock \
-  --outdir outputs/B4_llm/reflection_case
+  --outdir outputs/B4/reflection_case
 ```
 
 The output includes `trace.json` with `failure_event` and `reflection` records,

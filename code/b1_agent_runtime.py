@@ -89,6 +89,20 @@ def _validate_runtime_input(payload: dict) -> dict:
     retries = payload["max_reflection_retries"]
     if not isinstance(retries, int) or isinstance(retries, bool) or retries < 0 or retries > 5:
         raise ValueError("max_reflection_retries must be an integer between 0 and 5")
+    payload.setdefault("agent_mode", "normal")
+    if payload["agent_mode"] not in {"normal", "plan_execute"}:
+        raise ValueError("agent_mode must be normal or plan_execute")
+    payload.setdefault("entity_retrieval_enabled", True)
+    if not isinstance(payload["entity_retrieval_enabled"], bool):
+        raise ValueError("entity_retrieval_enabled must be boolean")
+    payload.setdefault("max_replans", 2)
+    payload.setdefault("max_plan_steps", 5)
+    for field, upper_bound in (("max_replans", 5), ("max_plan_steps", 12)):
+        value = payload[field]
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0 or value > upper_bound:
+            raise ValueError(f"{field} must be an integer between 0 and {upper_bound}")
+    if payload["max_plan_steps"] < 1:
+        raise ValueError("max_plan_steps must be at least 1")
     return payload
 
 
@@ -305,6 +319,231 @@ def _fixture_tool_messages(tool_calls: list[dict], preset_messages: dict) -> lis
     return results
 
 
+def _routing_config_path(routing_config: str | None) -> Path:
+    if routing_config:
+        return Path(routing_config).resolve()
+    return Path(__file__).resolve().parents[1] / "configs" / "routing.yaml"
+
+
+def _apply_entity_routing(
+    messages: list[dict[str, Any]],
+    user_input: str,
+    tools_schema: list[dict[str, Any]],
+    model_file: Path,
+    routing_file: Path,
+    llm_mode: str,
+    artifact_dir: Path,
+    execute_tools: Any,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    from b4_local_agent_llm import route_entities
+    from entity_retrieval_routing import (
+        RetrievalContext,
+        append_routing_log,
+        build_retrieval_context,
+        build_search_tool_calls,
+        entity_route_plan_from_dict,
+        inject_retrieval_context,
+        retrieval_results_from_tool_messages,
+        save_routing_artifacts,
+    )
+
+    route_result = route_entities(
+        str(model_file),
+        messages,
+        tools_schema,
+        str(routing_file),
+        llm_mode,
+        str(artifact_dir),
+    )
+    route_plan = entity_route_plan_from_dict(route_result["route_plan"])
+    retrieval_results: list[dict[str, Any]] = []
+    tool_calls = build_search_tool_calls(route_plan, tools_schema) if route_plan.need_retrieval else []
+    if route_plan.need_retrieval and not tool_calls:
+        retrieval_results = [
+            {
+                "ok": False,
+                "route": "entity_retrieval",
+                "query": term.query,
+                "term": term.term,
+                "results": [],
+                "error_type": "SEARCH_TOOL_UNAVAILABLE",
+                "error_message": "No search tool is available in the selected toolset.",
+            }
+            for term in route_plan.terms
+        ]
+    elif tool_calls:
+        try:
+            tool_messages = execute_tools(tool_calls)
+            retrieval_results = retrieval_results_from_tool_messages(route_plan, tool_messages)
+        except Exception as exc:
+            retrieval_results = [
+                {
+                    "ok": False,
+                    "route": "entity_retrieval",
+                    "query": term.query,
+                    "term": term.term,
+                    "results": [],
+                    "error_type": type(exc).__name__,
+                    "error_message": str(exc),
+                }
+                for term in route_plan.terms
+            ]
+    context = (
+        build_retrieval_context(route_plan, retrieval_results, read_yaml(routing_file))
+        if route_plan.need_retrieval
+        else RetrievalContext(
+            route="entity_retrieval",
+            trigger_terms=[],
+            queries=[],
+            snippets=[],
+            instruction="No entity retrieval was needed.",
+        )
+    )
+    routed_messages = inject_retrieval_context(messages, context)
+    save_routing_artifacts(artifact_dir, route_plan, retrieval_results, context)
+    append_routing_log(artifact_dir / "routing_log.jsonl", user_input, route_plan, context, retrieval_results)
+    return routed_messages, {
+        "need_retrieval": route_plan.need_retrieval,
+        "terms": [term.term for term in route_plan.terms],
+        "query_count": len(tool_calls),
+        "snippet_count": len(context.snippets),
+        "failure_count": sum(1 for item in retrieval_results if not item.get("ok", False)),
+        "artifact_dir": str(artifact_dir),
+        "backend": route_result.get("backend"),
+    }
+
+
+def _run_plan_execute_agent(
+    input_file: Path,
+    runtime: dict[str, Any],
+    tools_config: str | None,
+    memory_config: str | None,
+    model_config: str | None,
+    routing_config: str | None,
+    output_dir: Path,
+    llm_mode: str | None,
+) -> dict[str, Any]:
+    if runtime["execution_mode"] != "integrated":
+        raise ValueError("plan_execute currently requires execution_mode=integrated")
+    if not tools_config or not memory_config or not model_config:
+        raise ValueError("plan_execute requires tools_config, memory_config, and model_config")
+    from b3_tool_layer import execute_tool_calls, get_tools_schema
+    from b4_plan_execute import run_plan_execute_task
+    from b5_20236493_adapter import load_memory
+
+    if len(_runtime_turns(runtime)) != 1:
+        raise ValueError("plan_execute currently accepts one user goal per runtime input")
+
+    tools_file = Path(tools_config).resolve()
+    memory_file = Path(memory_config).resolve()
+    model_file = Path(model_config).resolve()
+    routing_file = _routing_config_path(routing_config)
+    selected_memory = load_memory(
+        str(memory_file),
+        runtime["selected_memory_ids"],
+        runtime["use_global_memory"],
+        runtime["user_input"],
+        str(output_dir),
+        runtime.get("auto_recall_memory"),
+        runtime.get("memory_top_k"),
+        runtime["conversation_id"],
+    )
+    tools_schema = get_tools_schema(str(tools_file), runtime["toolset"], str(output_dir))
+    mode = llm_mode or _default_llm_mode(model_file)
+    first_turn = _runtime_turns(runtime)[0]
+    system_prompt = _load_system_prompt(input_file, runtime, first_turn)
+    memory_context = _memory_context(selected_memory)
+    if memory_context:
+        system_prompt = f"{system_prompt}\n\n{memory_context}"
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": first_turn["user_input"]},
+    ]
+    entity_events = []
+    if runtime["entity_retrieval_enabled"] and routing_file.is_file():
+        routing_dir = output_dir / "entity_routing" / "turn_001"
+        messages, event = _apply_entity_routing(
+            messages,
+            first_turn["user_input"],
+            tools_schema,
+            model_file,
+            routing_file,
+            mode,
+            routing_dir,
+            lambda calls: execute_tool_calls(calls, str(tools_file), runtime["toolset"], str(routing_dir)),
+        )
+        entity_events.append(event)
+    result = run_plan_execute_task(
+        first_turn["user_input"],
+        messages,
+        tools_schema,
+        lambda calls: execute_tool_calls(
+            calls,
+            str(tools_file),
+            runtime["toolset"],
+            str(output_dir / "b3_plan_execute"),
+        ),
+        output_dir,
+        str(model_file),
+        mode,
+        runtime["max_turns"],
+        runtime["max_replans"],
+        runtime["max_plan_steps"],
+    )
+    write_json(result["messages"], output_dir / "messages.json")
+    trace = {
+        "conversation_id": runtime["conversation_id"],
+        "execution_mode": runtime["execution_mode"],
+        "agent_mode": "plan_execute",
+        "status": result["status"],
+        "toolset": runtime["toolset"],
+        "llm_mode": mode,
+        "executed_steps": result["executed_steps"],
+        "replan_count": result["replan_count"],
+        "plan_revision": result["plan"]["revision"],
+        "entity_routing_events": entity_events,
+        "final_answer_path": "final_answer.md",
+        "memory_save": {"requested": runtime["save_memory"], "status": "not_requested"},
+    }
+    saved_memory = None
+    if runtime["save_memory"] != "none" and result["status"] == "success":
+        try:
+            from b5_20236493_adapter import save_memory
+
+            write_json(trace, output_dir / "trace.json")
+            saved_memory = save_memory(
+                str(memory_file),
+                runtime["conversation_id"],
+                runtime["save_memory"],
+                str(output_dir / "messages.json"),
+                str(output_dir / "trace.json"),
+                str(output_dir / "final_answer.md"),
+                str(output_dir),
+            )
+            trace["memory_save"] = {"requested": runtime["save_memory"], "status": "success"}
+        except Exception as exc:
+            trace["status"] = "partial"
+            trace["memory_save"] = {
+                "requested": runtime["save_memory"],
+                "status": "error",
+                "error": {"type": type(exc).__name__, "message": str(exc)},
+            }
+    write_json(trace, output_dir / "trace.json")
+    return {
+        "conversation_id": runtime["conversation_id"],
+        "execution_mode": runtime["execution_mode"],
+        "status": trace["status"],
+        "final_answer": result["final_ai_message"]["content"],
+        "messages_path": str(output_dir / "messages.json"),
+        "trace_path": str(output_dir / "trace.json"),
+        "final_answer_path": str(output_dir / "final_answer.md"),
+        "selected_memory": selected_memory,
+        "saved_memory": saved_memory,
+        "plan_path": str(output_dir / "plan.json"),
+        "plan_state_path": str(output_dir / "plan_state.json"),
+    }
+
+
 def run_agent(
     input_path: str,
     tools_config: str | None,
@@ -313,13 +552,27 @@ def run_agent(
     outdir: str,
     llm_mode: str | None = None,
     resume: str | None = None,
+    routing_config: str | None = None,
 ) -> dict:
     started = perf_counter()
     input_file = Path(input_path).resolve()
     output_dir = Path(outdir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
+    if not resume:
+        runtime_preview = _validate_runtime_input(read_json(input_file))
+        if runtime_preview["agent_mode"] == "plan_execute":
+            return _run_plan_execute_agent(
+                input_file,
+                runtime_preview,
+                tools_config,
+                memory_config,
+                model_config,
+                routing_config,
+                output_dir,
+                llm_mode,
+            )
     fixture_data = None
-    tools_file = memory_file = model_file = None
+    tools_file = memory_file = model_file = routing_file = None
     if resume:
         state = _load_checkpoint(resume)
         runtime = state["runtime"]
@@ -344,8 +597,13 @@ def run_agent(
         pending_last_ai_message = state.get("pending_last_ai_message")
         reflection_retry_count = state.get("reflection_retry_count", 0)
         reflections = state.get("reflections", [])
+        entity_routing_events = state.get("entity_routing_events", [])
         runtime.setdefault("reflection_enabled", True)
         runtime.setdefault("max_reflection_retries", 1)
+        runtime.setdefault("agent_mode", "normal")
+        runtime.setdefault("entity_retrieval_enabled", True)
+        runtime.setdefault("max_replans", 2)
+        runtime.setdefault("max_plan_steps", 5)
         if execution_mode == "fixture":
             fixture_data = _load_fixture_inputs(input_file, runtime)
         else:
@@ -356,6 +614,7 @@ def run_agent(
             tools_file = Path(tools_config).resolve()
             memory_file = Path(memory_config).resolve()
             model_file = Path(model_config).resolve()
+            routing_file = _routing_config_path(routing_config)
         if status != "running":
             print(f"checkpoint already finished with status={status}")
     else:
@@ -367,6 +626,7 @@ def run_agent(
             selected_memory = fixture_data["selected_memory"]
             tools_schema = fixture_data["tools_schema"]
             mode = "fixture"
+            routing_file = None
         else:
             if not tools_config or not memory_config or not model_config:
                 raise ValueError("integrated mode requires tools_config, memory_config, and model_config")
@@ -376,6 +636,7 @@ def run_agent(
             tools_file = Path(tools_config).resolve()
             memory_file = Path(memory_config).resolve()
             model_file = Path(model_config).resolve()
+            routing_file = _routing_config_path(routing_config)
             selected_memory = load_memory(
                 str(memory_file),
                 runtime["selected_memory_ids"],
@@ -416,6 +677,7 @@ def run_agent(
         pending_last_ai_message = None
         reflection_retry_count = 0
         reflections = []
+        entity_routing_events = []
         if selected_memory.get("status") in {"partial", "error"}:
             warnings.append("memory selection completed with errors")
 
@@ -446,6 +708,7 @@ def run_agent(
                 "pending_last_ai_message": pending_last_ai_message,
                 "reflection_retry_count": reflection_retry_count,
                 "reflections": reflections,
+                "entity_routing_events": entity_routing_events,
                 "updated_at": now_iso(),
             },
         )
@@ -466,6 +729,29 @@ def run_agent(
             messages.append({"role": "user", "content": current_user_turn["user_input"]})
             if isinstance(history_max_chars, int):
                 messages = _summarize_messages(messages, history_max_chars, keep_last)
+            if (
+                execution_mode == "integrated"
+                and runtime["entity_retrieval_enabled"]
+                and isinstance(routing_file, Path)
+                and routing_file.is_file()
+            ):
+                routing_dir = output_dir / "entity_routing" / f"turn_{next_user_turn_index + 1:03d}"
+                messages, routing_event = _apply_entity_routing(
+                    messages,
+                    current_user_turn["user_input"],
+                    tools_schema,
+                    model_file,
+                    routing_file,
+                    mode,
+                    routing_dir,
+                    lambda calls: execute_tool_calls(
+                        calls,
+                        str(tools_file),
+                        runtime["toolset"],
+                        str(routing_dir),
+                    ),
+                )
+                entity_routing_events.append(routing_event)
             # Persist the active turn before the potentially long LLM call so
             # resume does not append the same user message a second time.
             save_state()
@@ -678,6 +964,7 @@ def run_agent(
         "max_reflection_retries": runtime["max_reflection_retries"],
         "reflection_count": len(reflections),
         "reflections": reflections,
+        "entity_routing_events": entity_routing_events,
         "user_turn_count": len(user_turns),
         "tool_rounds_used": tool_rounds,
         "llm_call_count": llm_calls,
@@ -751,6 +1038,7 @@ def run_batch(
     model_config: str | None,
     outdir: str,
     llm_mode: str | None = None,
+    routing_config: str | None = None,
 ) -> dict:
     batch_file = Path(batch_input_path).resolve()
     output_dir = Path(outdir).resolve()
@@ -776,6 +1064,8 @@ def run_batch(
                 model_config,
                 str(task_dir),
                 llm_mode,
+                None,
+                routing_config,
             )
             results.append(
                 {
@@ -844,6 +1134,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tools_config")
     parser.add_argument("--memory_config")
     parser.add_argument("--model_config")
+    parser.add_argument("--routing_config")
     parser.add_argument("--llm_mode", choices=["mock", "prompt_json", "native_tools"], default=None)
     parser.add_argument("--resume")
     parser.add_argument("--outdir", required=True)
@@ -856,6 +1147,7 @@ def main(argv: list[str] | None = None) -> int:
         tools_config = str(resolve_cli_path(args.tools_config)) if args.tools_config else None
         memory_config = str(resolve_cli_path(args.memory_config)) if args.memory_config else None
         model_config = str(resolve_cli_path(args.model_config)) if args.model_config else None
+        routing_config = str(resolve_cli_path(args.routing_config)) if args.routing_config else None
         outdir = str(resolve_cli_path(args.outdir))
         if args.batch_input:
             result = run_batch(
@@ -865,6 +1157,7 @@ def main(argv: list[str] | None = None) -> int:
                 model_config,
                 outdir,
                 args.llm_mode,
+                routing_config,
             )
             print(Path(outdir) / "batch_report.json")
         else:
@@ -876,6 +1169,7 @@ def main(argv: list[str] | None = None) -> int:
                 outdir,
                 args.llm_mode,
                 str(resolve_cli_path(args.resume)) if args.resume else None,
+                routing_config,
             )
             print(result["final_answer_path"])
         return 0

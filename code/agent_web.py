@@ -449,7 +449,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="GPT-style Web UI for the local Agent.")
     parser.add_argument("--project_root", default=str(project_root))
     parser.add_argument("--static_root", default=str(project_root / "web"))
-    parser.add_argument("--outdir", default=str(project_root / "outputs" / "web_chat"))
+    parser.add_argument("--outdir", default=str(project_root / "outputs" / "B1" / "web_chat"))
     parser.add_argument("--tools_config", default=str(project_root / "configs" / "tools.yaml"))
     parser.add_argument("--memory_config", default=str(project_root / "configs" / "memory.yaml"))
     parser.add_argument("--model_config", default=str(project_root / "configs" / "model_dpo.yaml"))

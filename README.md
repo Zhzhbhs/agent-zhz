@@ -10,7 +10,11 @@ GitHub 仓库仅包含可复现的核心源码、配置、样例数据、文档�
 
 ## [PROJECT_USAGE.md](PROJECT_USAGE.md)
 
+B2/B3 网页验收、9 Skill 任务包和进阶证据一键生成：[`docs/B2_B3_WEB_EVIDENCE_GUIDE.md`](docs/B2_B3_WEB_EVIDENCE_GUIDE.md)
+
 B4 失败反思与二次决策功能说明：[`docs/B4_REFLECTION.md`](docs/B4_REFLECTION.md)
+
+B4 结构化 Plan-and-Execute 与实体感知检索路由：[`docs/B4_PLAN_ENTITY_ROUTING.md`](docs/B4_PLAN_ENTITY_ROUTING.md)
 
 SerpApi 配置请复制 `.agent_search_env.example` 为 `.agent_search_env`，再填写真实
 API Key；`.agent_search_env` 已被 Git 忽略。

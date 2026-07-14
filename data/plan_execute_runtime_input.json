@@ -1,0 +1,15 @@
+{
+  "conversation_id": "plan_execute_demo",
+  "execution_mode": "integrated",
+  "agent_mode": "plan_execute",
+  "user_input": "帮我阅读 docs/agent_intro.txt，总结三条中文要点。",
+  "system_prompt_path": "../prompts/local_tool_agent.txt",
+  "toolset": "advanced_tools",
+  "max_turns": 8,
+  "max_replans": 2,
+  "max_plan_steps": 5,
+  "entity_retrieval_enabled": true,
+  "selected_memory_ids": [],
+  "use_global_memory": false,
+  "save_memory": "none"
+}

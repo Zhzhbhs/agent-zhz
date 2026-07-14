@@ -34,7 +34,7 @@ if [[ "$AGENT_NETWORK_SEARCH_PROVIDER" == "serpapi" && -z "${SERPAPI_API_KEY:-}"
 fi
 
 SESSION_ID="chat_$(date +%Y%m%d_%H%M%S)"
-DEMO_ROOT="$PROJECT_ROOT/outputs/acceptance_demo"
+DEMO_ROOT="$PROJECT_ROOT/outputs/B1/acceptance_demo"
 SESSION_ROOT="$DEMO_ROOT/sessions/$SESSION_ID"
 SKILL_ROOT="$SESSION_ROOT/00_skill_catalog"
 CHAT_ROOT="$SESSION_ROOT/01_chat"

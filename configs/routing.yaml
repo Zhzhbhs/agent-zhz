@@ -1,0 +1,40 @@
+routing:
+  keyword_search:
+    enabled: true
+  model_tool_call:
+    enabled: true
+  entity_retrieval:
+    enabled: true
+    mode: light
+    max_terms_per_turn: 2
+    max_queries_per_term: 1
+    max_results_per_query: 3
+    max_context_chars: 1800
+    skip_if_memory_hit: true
+    require_answer_dependency: true
+    block_on_search_failure: false
+    save_retrieval_to_memory: false
+    trigger_threshold: 0.65
+    common_term_blacklist:
+      - Python
+      - JSON
+      - Linux
+      - Git
+      - Markdown
+      - Agent
+      - LLM
+      - API
+      - RAG
+    project_known_terms:
+      - B1
+      - B2
+      - B3
+      - B4
+      - B5
+      - AIMessage
+      - ToolMessage
+      - SystemMessage
+      - HumanMessage
+      - tools_schema
+      - Agent Loop
+      - local_tool_agent
