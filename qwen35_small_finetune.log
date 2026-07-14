@@ -1,0 +1,13 @@
+[2026-07-13 17:15:52] Starting small Qwen3.5-4B DPO fine-tune bootstrap
+[2026-07-13 17:15:52] Project root: /home/codexgpu/Project/agent-zhz
+[2026-07-13 17:15:52] Python: /home/codexgpu/Project/agent-zhz/.venv-agent/bin/python
+[2026-07-13 17:15:52] Dataset: /home/codexgpu/Project/agent-zhz/outputs/search_post_training_lab_mock/sft/search_preference_pairs.jsonl
+[2026-07-13 17:15:52] Output: /home/codexgpu/Project/agent-zhz/outputs/qwen35_4b_small_search_dpo_lora
+[2026-07-13 17:15:52] CUDA_VISIBLE_DEVICES=0
+[2026-07-13 17:15:52] Model directory is missing; validating archive before extraction: /home/codexgpu/Project/agent-zhz/models/Qwen3.5-4B.tar.gz
+
+gzip: stdin: unexpected end of file
+tar: Unexpected EOF in archive
+tar: Error is not recoverable: exiting now
+[2026-07-13 17:15:52] ERROR: Model archive is incomplete or corrupted: /home/codexgpu/Project/agent-zhz/models/Qwen3.5-4B.tar.gz
+[2026-07-13 17:15:52] Please replace it with a complete Qwen3.5-4B archive or an extracted /home/codexgpu/Project/agent-zhz/models/Qwen3.5-4B directory.

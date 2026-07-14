@@ -5,7 +5,9 @@ memory/
 models/*
 !models/.gitkeep
 .venv-agent/
+.venv/
 .agent_search_env
 .env
 .env.*
 !.env.example
+.venv
