@@ -506,6 +506,87 @@ def compress_text(text: str, max_chars: int = 420) -> str:
     return "\n".join(summary)
 
 
+def _memory_field(line: str) -> tuple[str, str] | None:
+    """Parse a simple ``field: value`` memory line for deterministic merging."""
+    stripped = line.strip().lstrip("-*").strip()
+    if ":" not in stripped and "：" not in stripped:
+        return None
+    separator = "：" if "：" in stripped else ":"
+    field, value = stripped.split(separator, 1)
+    field = field.strip()
+    value = value.strip()
+    if not field or not value or len(field) > 80:
+        return None
+    return field.casefold(), value
+
+
+def merge_memory_content(existing: str, incoming: str) -> tuple[str, dict[str, Any]]:
+    """Merge memory text and record duplicate, supplement, and conflict actions.
+
+    Exact duplicate lines are ignored.  A new ``field: value`` line replaces an
+    older line with the same field and a different value; other new lines are
+    appended as supplements.  The returned comparison is the evidence required
+    to explain how the old and new documents were reconciled.
+    """
+    existing_lines = [line.rstrip() for line in existing.splitlines()]
+    normalized_to_index = {
+        line.strip().casefold(): index
+        for index, line in enumerate(existing_lines)
+        if line.strip()
+    }
+    fields: dict[str, tuple[int, str]] = {}
+    for index, line in enumerate(existing_lines):
+        parsed = _memory_field(line)
+        if parsed:
+            fields[parsed[0]] = (index, parsed[1])
+
+    duplicates: list[str] = []
+    supplements: list[str] = []
+    conflicts: list[dict[str, str]] = []
+    for raw_line in incoming.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        normalized = line.casefold()
+        if normalized in normalized_to_index:
+            duplicates.append(line)
+            continue
+        parsed = _memory_field(line)
+        if parsed and parsed[0] in fields:
+            index, old_value = fields[parsed[0]]
+            if old_value.casefold() == parsed[1].casefold():
+                duplicates.append(line)
+                continue
+            old_line = existing_lines[index]
+            existing_lines[index] = line
+            conflicts.append(
+                {
+                    "field": parsed[0],
+                    "old_line": old_line,
+                    "new_line": line,
+                    "resolution": "replace_old_with_new",
+                }
+            )
+            normalized_to_index.pop(old_line.strip().casefold(), None)
+            normalized_to_index[normalized] = index
+            fields[parsed[0]] = (index, parsed[1])
+            continue
+        existing_lines.append(line)
+        normalized_to_index[normalized] = len(existing_lines) - 1
+        if parsed:
+            fields[parsed[0]] = (len(existing_lines) - 1, parsed[1])
+        supplements.append(line)
+
+    merged = "\n".join(existing_lines).rstrip() + "\n"
+    comparison = {
+        "duplicate_lines_skipped": duplicates,
+        "supplement_lines_appended": supplements,
+        "conflicts_resolved": conflicts,
+        "policy": "exact duplicate -> skip; same field with new value -> replace; otherwise -> append",
+    }
+    return merged, comparison
+
+
 def update_memory_document(config_path: Path, outdir: Path) -> dict:
     paths = _memory_paths(config_path)
     Path(paths["conversations"]).mkdir(parents=True, exist_ok=True)
@@ -513,14 +594,30 @@ def update_memory_document(config_path: Path, outdir: Path) -> dict:
     memory_id = "mem_conversation_advanced_update_demo"
     rel_path = "conversations/advanced_update_demo.md"
     target = paths["root"] / rel_path
-    existing = read_text(target) if target.exists() else "# Advanced Update Demo\n\nInitial memory for update and conflict-merge demonstration.\n"
-    update_text = "补充：Agent 进阶 memory 支持更新、去重、关键词检索和向量检索。"
-    if update_text in existing:
-        merged = existing
-        action = "duplicate_skipped"
+    previous_persisted = read_text(target) if target.exists() else None
+    # Use a fixed baseline for this controlled acceptance case so every run
+    # demonstrates all three branches even after the demo document was updated
+    # by an earlier run.  Only this dedicated demo memory is reset.
+    existing = (
+        "# Advanced Update Demo\n\n"
+        "模型配置：Qwen3.5-4B\n"
+        "检索能力：关键词检索\n"
+        "补充：当前只记录关键词检索。\n"
+    )
+    incoming = (
+        "# Advanced Update Demo\n"
+        "模型配置：Qwen3.5-4B + Search DPO\n"
+        "检索能力：关键词检索\n"
+        "补充：Agent memory 支持更新、去重、关键词检索和向量检索。\n"
+        "补充能力：向量检索与冲突管理\n"
+    )
+    merged, comparison = merge_memory_content(existing, incoming)
+    if comparison["conflicts_resolved"]:
+        action = "conflict_resolved"
+    elif comparison["supplement_lines_appended"]:
+        action = "supplement_appended"
     else:
-        merged = existing.rstrip() + "\n\n## Advanced Update\n\n" + update_text + "\n"
-        action = "appended"
+        action = "duplicates_skipped"
     write_text(merged, target)
     now = now_iso()
     index[memory_id] = {
@@ -534,7 +631,17 @@ def update_memory_document(config_path: Path, outdir: Path) -> dict:
         "updated_at": now,
     }
     write_json(index, paths["index"])
-    result = {"status": "success", "memory_id": memory_id, "action": action, "path": rel_path}
+    result = {
+        "status": "success",
+        "memory_id": memory_id,
+        "action": action,
+        "path": rel_path,
+        "previous_persisted_content": previous_persisted,
+        "old_content": existing,
+        "incoming_content": incoming,
+        "merged_content": merged,
+        "comparison": comparison,
+    }
     write_json(result, outdir / "b5_memory_update_result.json")
     return result
 
@@ -564,32 +671,87 @@ def analyze_bad_memory_effect(config_path: Path, outdir: Path) -> dict:
 # One-command demo
 
 
+def _module_outdirs(args: argparse.Namespace) -> tuple[dict[str, Path], Path]:
+    if args.evidence_root:
+        root = resolve_cli_path(args.evidence_root)
+        run_id = str(args.run_id or "advanced").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", run_id):
+            raise ValueError("run_id may contain only letters, numbers, dot, underscore, and hyphen")
+        directories = {name: root / name / run_id / "advanced" for name in ("B1", "B2", "B3", "B4", "B5")}
+        index_dir = root
+    elif args.outdir:
+        legacy = resolve_cli_path(args.outdir)
+        directories = {name: legacy for name in ("B1", "B2", "B3", "B4", "B5")}
+        index_dir = legacy
+    else:
+        raise ValueError("either --evidence_root or --outdir is required")
+    for directory in directories.values():
+        directory.mkdir(parents=True, exist_ok=True)
+    index_dir.mkdir(parents=True, exist_ok=True)
+    return directories, index_dir
+
+
 def run_all(args: argparse.Namespace) -> dict:
-    outdir = resolve_cli_path(args.outdir)
-    outdir.mkdir(parents=True, exist_ok=True)
+    module_dirs, index_dir = _module_outdirs(args)
+    b1_dir = module_dirs["B1"]
+    b2_dir = module_dirs["B2"]
+    b3_dir = module_dirs["B3"]
+    b4_dir = module_dirs["B4"]
+    b5_dir = module_dirs["B5"]
     tools_config = resolve_cli_path(args.tools_config)
     memory_config = resolve_cli_path(args.memory_config)
     model_config = resolve_cli_path(args.model_config)
 
-    tools_schema = get_tools_schema(str(tools_config), args.toolset, str(outdir))
-    auto_schema = export_auto_schema(tools_config, args.toolset, outdir)
+    write_json(
+        {
+            "status": "implemented",
+            "features": [
+                "multi-turn input and repeated tool loop",
+                "checkpoint resume at the B4-to-B3 boundary",
+                "batch execution",
+                "history compression",
+                "system-prompt template switching and addition",
+            ],
+            "runtime": "code/b1_agent_runtime.py",
+            "terminal_evidence": "scripts/run_module_evidence.sh",
+        },
+        b1_dir / "b1_advanced_feature_map.json",
+    )
+    write_json(
+        {
+            "status": "implemented",
+            "features": [
+                "TF-IDF local search",
+                "sandboxed code execution",
+                "composite skills",
+                "structured error codes",
+                "resource and risk limits",
+            ],
+            "runtime": "code/b2_run_skill.py",
+            "terminal_evidence": "scripts/run_module_evidence.sh",
+        },
+        b2_dir / "b2_advanced_feature_map.json",
+    )
+
+    tools_schema = get_tools_schema(str(tools_config), args.toolset, str(b3_dir))
+    auto_schema = export_auto_schema(tools_config, args.toolset, b3_dir)
     batch_calls = [
         {"id": "call_file_001", "name": "file_reader", "args": {"path": "docs/agent_intro.txt", "max_chars": 500}},
         {"id": "call_calc_001", "name": "calculator", "args": {"expression": "23 * 17 + 9"}},
         {"id": "call_calc_002", "name": "calculator", "args": {"expression": "23 * 17 + 9"}},
         {"id": "call_search_001", "name": "local_file_search", "args": {"query": "tool calling", "root_dir": "docs", "file_types": ["txt", "md"], "top_k": 2}},
     ]
-    write_json({"tool_calls": batch_calls}, outdir / "b3_advanced_batch_tool_calls.json")
-    b3_stats = execute_with_retry_cache_stats(batch_calls, tools_config, args.toolset, outdir, max_retries=1)
-    b3_compare = compare_schema_descriptions(tools_schema, outdir)
+    write_json({"tool_calls": batch_calls}, b3_dir / "b3_advanced_batch_tool_calls.json")
+    b3_stats = execute_with_retry_cache_stats(batch_calls, tools_config, args.toolset, b3_dir, max_retries=1)
+    b3_compare = compare_schema_descriptions(tools_schema, b3_dir)
 
-    b4_plan = run_plan_execute_demo(tools_config, outdir)
-    b4_compare = compare_b4_tool_binding_modes(model_config, tools_schema, outdir)
+    b4_plan = run_plan_execute_demo(tools_config, b4_dir)
+    b4_compare = compare_b4_tool_binding_modes(model_config, tools_schema, b4_dir)
 
-    b5_keyword = search_memory(memory_config, "Agent 工具调用 memory", args.top_k, "keyword", outdir)
-    b5_vector = search_memory(memory_config, "Agent 工具调用 memory", args.top_k, "vector", outdir)
-    b5_update = update_memory_document(memory_config, outdir)
-    b5_bad = analyze_bad_memory_effect(memory_config, outdir)
+    b5_keyword = search_memory(memory_config, "Agent 工具调用 memory", args.top_k, "keyword", b5_dir)
+    b5_vector = search_memory(memory_config, "Agent 工具调用 memory", args.top_k, "vector", b5_dir)
+    b5_update = update_memory_document(memory_config, b5_dir)
+    b5_bad = analyze_bad_memory_effect(memory_config, b5_dir)
 
     report_lines = [
         "# Advanced Requirements Report",
@@ -619,15 +781,18 @@ def run_all(args: argparse.Namespace) -> dict:
         "",
         "## Output Files",
     ]
-    for path in sorted(outdir.glob("*.json")):
-        report_lines.append(f"- `{path.name}`")
-    _write_report(outdir / "advanced_requirements_report.md", report_lines)
+    for module_name, directory in module_dirs.items():
+        report_lines.append(f"- `{module_name}`: `{directory}`")
+    report_name = f"advanced_requirements_report_{args.run_id}.md" if args.evidence_root and args.run_id else "advanced_requirements_report.md"
+    report_path = index_dir / report_name
+    _write_report(report_path, report_lines)
     result = {
         "status": "success",
-        "outdir": str(outdir),
-        "report_path": str(outdir / "advanced_requirements_report.md"),
+        "module_outdirs": {name: str(path) for name, path in module_dirs.items()},
+        "report_path": str(report_path),
     }
-    write_json(result, outdir / "advanced_requirements_summary.json")
+    summary_name = f"advanced_requirements_summary_{args.run_id}.json" if args.evidence_root and args.run_id else "advanced_requirements_summary.json"
+    write_json(result, index_dir / summary_name)
     return result
 
 
@@ -638,7 +803,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model_config", default="../configs/model.yaml")
     parser.add_argument("--toolset", default="advanced_tools")
     parser.add_argument("--top_k", type=int, default=3)
-    parser.add_argument("--outdir", required=True)
+    parser.add_argument("--outdir", help="Legacy single-directory output mode.")
+    parser.add_argument("--evidence_root", help="Canonical root containing outputs/B1 through outputs/B5.")
+    parser.add_argument("--run_id", help="Run directory name used with --evidence_root.")
     return parser
 
 

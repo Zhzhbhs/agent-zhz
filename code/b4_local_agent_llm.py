@@ -7,6 +7,7 @@ import os
 import re
 import sys
 from copy import deepcopy
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -1233,12 +1234,102 @@ def generate_with_reflection(
     return result
 
 
+def route_entities(
+    model_config: str,
+    messages: list[dict],
+    tools_schema: list[dict],
+    routing_config: str,
+    mode: str = "mock",
+    artifact_dir: str | None = None,
+) -> dict[str, Any]:
+    """Run the B4 entity pre-check without answering or executing a search tool."""
+    from entity_retrieval_routing import (
+        build_router_prompt,
+        heuristic_route_plan,
+        normalize_route_plan,
+        should_skip_by_static_rules,
+    )
+
+    config = read_yaml(routing_config)
+    if not isinstance(config, dict):
+        raise ValueError("routing.yaml must contain an object")
+    user_input = _latest_user_text(messages)
+    memory_context = "\n".join(
+        str(message.get("content", ""))
+        for message in messages
+        if message.get("role") == "system" and "<memory" in str(message.get("content", ""))
+    )
+    skip_reason = should_skip_by_static_rules(user_input, config)
+    if skip_reason or mode == "mock":
+        raw_plan = heuristic_route_plan(user_input, memory_context, config)
+        raw_output = json.dumps(raw_plan, ensure_ascii=False, indent=2)
+        backend = "heuristic"
+        fallback_error = None
+    else:
+        router_prompt_path = Path(__file__).resolve().parents[1] / "prompts" / "entity_retrieval_router.txt"
+        router_prompt = build_router_prompt(
+            read_text(router_prompt_path),
+            user_input,
+            memory_context,
+            tools_schema,
+            config,
+        )
+        try:
+            generated = generate_ai_message(
+                model_config,
+                [
+                    {"role": "system", "content": router_prompt},
+                    {"role": "user", "content": "Return the route plan JSON inside AIMessage.content."},
+                ],
+                [],
+                mode,
+            )
+            if generated.get("status") != "success":
+                raise ValueError(str(generated.get("error") or "entity router generation failed"))
+            model_raw_output = str(generated["ai_message"].get("content", ""))
+            raw_plan = safe_json_loads(model_raw_output)
+            raw_output = model_raw_output
+            backend = mode
+            fallback_error = None
+        except Exception as exc:
+            raw_plan = heuristic_route_plan(user_input, memory_context, config)
+            raw_output = json.dumps(raw_plan, ensure_ascii=False, indent=2)
+            backend = "heuristic_fallback"
+            fallback_error = {"type": type(exc).__name__, "message": str(exc), "requested_backend": mode}
+    route_plan = normalize_route_plan(raw_plan, config)
+    if artifact_dir:
+        output_dir = Path(artifact_dir)
+        write_text(raw_output.rstrip() + "\n", output_dir / "raw_entity_route_output.txt")
+        write_json(asdict(route_plan), output_dir / "entity_route_plan.json")
+        if fallback_error:
+            write_json(fallback_error, output_dir / "entity_route_warning.json")
+    return {
+        "status": "success",
+        "route_plan": asdict(route_plan),
+        "raw_output": raw_output,
+        "backend": backend,
+        "warning": fallback_error,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Generate one AIMessage with a local or mock LLM.")
+    parser = argparse.ArgumentParser(description="Run a B4 decision, entity route, or Plan-and-Execute phase.")
     parser.add_argument("--model_config", required=True)
     parser.add_argument("--messages", required=True)
     parser.add_argument("--tools_schema", required=True)
-    parser.add_argument("--mode", choices=["mock", "prompt_json", "native_tools"], required=True)
+    parser.add_argument(
+        "--mode",
+        choices=["mock", "prompt_json", "native_tools", "route_entities", "plan", "execute_step", "replan", "finalize"],
+        required=True,
+    )
+    parser.add_argument("--llm_mode", choices=["mock", "prompt_json", "native_tools"], default="mock")
+    parser.add_argument("--routing_config")
+    parser.add_argument("--goal")
+    parser.add_argument("--plan")
+    parser.add_argument("--plan_state")
+    parser.add_argument("--current_step")
+    parser.add_argument("--failure_event")
+    parser.add_argument("--max_plan_steps", type=int, default=5)
     parser.add_argument("--outdir", required=True)
     return parser
 
@@ -1247,14 +1338,84 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         outdir = resolve_cli_path(args.outdir)
-        generate_ai_message(
-            str(resolve_cli_path(args.model_config)),
-            read_json(resolve_cli_path(args.messages)),
-            read_json(resolve_cli_path(args.tools_schema)),
-            args.mode,
-            str(outdir),
-        )
-        print(outdir / "ai_message.json")
+        model_config = str(resolve_cli_path(args.model_config))
+        messages = read_json(resolve_cli_path(args.messages))
+        tools_schema = read_json(resolve_cli_path(args.tools_schema))
+        if args.mode in {"mock", "prompt_json", "native_tools"}:
+            generate_ai_message(model_config, messages, tools_schema, args.mode, str(outdir))
+            output_path = outdir / "ai_message.json"
+        elif args.mode == "route_entities":
+            if not args.routing_config:
+                raise ValueError("--routing_config is required for route_entities")
+            route_entities(
+                model_config,
+                messages,
+                tools_schema,
+                str(resolve_cli_path(args.routing_config)),
+                args.llm_mode,
+                str(outdir),
+            )
+            output_path = outdir / "entity_route_plan.json"
+        else:
+            from b4_plan_execute import (
+                b4_execute_step,
+                b4_finalize,
+                b4_plan,
+                b4_replan,
+                init_plan_state,
+                select_next_step,
+            )
+
+            goal = args.goal or _latest_user_text(messages)
+            if args.mode == "plan":
+                plan = b4_plan(messages, tools_schema, goal, model_config, args.llm_mode, args.max_plan_steps)
+                write_json(plan, outdir / "plan.json")
+                write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", outdir / "raw_plan_output.txt")
+                output_path = outdir / "plan.json"
+            else:
+                if not args.plan:
+                    raise ValueError(f"--plan is required for {args.mode}")
+                plan = read_json(resolve_cli_path(args.plan))
+                plan_state = (
+                    read_json(resolve_cli_path(args.plan_state))
+                    if args.plan_state
+                    else init_plan_state(plan)
+                )
+                if args.mode == "execute_step":
+                    current_step = (
+                        read_json(resolve_cli_path(args.current_step))
+                        if args.current_step
+                        else select_next_step(plan, plan_state)
+                    )
+                    if not isinstance(current_step, dict):
+                        raise ValueError("no executable current step was found")
+                    ai_message = b4_execute_step(
+                        goal, current_step, plan_state, messages, tools_schema, model_config, args.llm_mode
+                    )
+                    write_json(ai_message, outdir / "ai_message.json")
+                    output_path = outdir / "ai_message.json"
+                elif args.mode == "replan":
+                    if not args.current_step or not args.failure_event:
+                        raise ValueError("--current_step and --failure_event are required for replan")
+                    failed_step = read_json(resolve_cli_path(args.current_step))
+                    failure_event = read_json(resolve_cli_path(args.failure_event))
+                    new_plan = b4_replan(
+                        plan,
+                        failed_step,
+                        failure_event,
+                        tools_schema,
+                        model_config,
+                        args.llm_mode,
+                        args.max_plan_steps,
+                    )
+                    write_json(new_plan, outdir / "new_plan.json")
+                    output_path = outdir / "new_plan.json"
+                else:
+                    ai_message = b4_finalize(goal, plan, plan_state, messages, model_config, args.llm_mode)
+                    write_json(ai_message, outdir / "ai_message_final.json")
+                    write_text(ai_message["content"].rstrip() + "\n", outdir / "final_answer.md")
+                    output_path = outdir / "ai_message_final.json"
+        print(output_path)
         return 0
     except Exception as exc:
         print(f"fatal: {type(exc).__name__}: {exc}", file=sys.stderr)

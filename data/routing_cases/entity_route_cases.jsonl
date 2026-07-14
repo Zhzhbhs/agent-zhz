@@ -1,0 +1,6 @@
+{"id":"need_search_self_rag","user_input":"Self-RAG 适合做我们 B4 的主动检索路由吗？","expected_need_retrieval":true,"expected_terms":["Self-RAG"]}
+{"id":"need_search_flare","user_input":"FLARE 和普通 RAG 的区别是什么？","expected_need_retrieval":true,"expected_terms":["FLARE"]}
+{"id":"need_search_piskvork","user_input":"Piskvork 采用的规则里有没有中国大陆国标五子棋规则？","expected_need_retrieval":true,"expected_terms":["Piskvork","中国大陆国标五子棋规则"]}
+{"id":"no_search_rewrite","user_input":"帮我把这句话润色得更正式：我们需要搜索一下这个问题。","expected_need_retrieval":false,"expected_terms":[]}
+{"id":"no_search_project_b4","user_input":"B4 在我们项目里负责什么？","expected_need_retrieval":false,"expected_terms":[]}
+{"id":"no_search_common_python","user_input":"Python 的 dict 怎么遍历？","expected_need_retrieval":false,"expected_terms":[]}

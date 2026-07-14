@@ -29,14 +29,15 @@ echo "============================================================"
 echo "GPU:      $GPU_INDEX"
 echo "Address:  http://$HOST:$PORT"
 echo "Model:    Qwen3.5-4B + search DPO adapter"
-echo "History:  $PROJECT_ROOT/outputs/web_chat/sessions"
+echo "Evidence: $PROJECT_ROOT/outputs/B1/web_chat"
+echo "History:  $PROJECT_ROOT/outputs/B1/web_chat/sessions"
 echo "Stop:     Ctrl+C"
 echo
 
 exec "$MODEL_PYTHON" "$PROJECT_ROOT/code/agent_web.py" \
   --project_root "$PROJECT_ROOT" \
   --static_root "$PROJECT_ROOT/web" \
-  --outdir "$PROJECT_ROOT/outputs/web_chat" \
+  --outdir "$PROJECT_ROOT/outputs/B1/web_chat" \
   --tools_config "$PROJECT_ROOT/configs/tools.yaml" \
   --memory_config "$PROJECT_ROOT/configs/memory.yaml" \
   --model_config "$PROJECT_ROOT/configs/model_dpo.yaml" \

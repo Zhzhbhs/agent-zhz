@@ -1,0 +1,10 @@
+[
+  {
+    "role": "system",
+    "content": "You are a local tool-using agent."
+  },
+  {
+    "role": "user",
+    "content": "Self-RAG 适合做我们 B4 的主动检索路由吗？"
+  }
+]
