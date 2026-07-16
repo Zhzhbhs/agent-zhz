@@ -1,4 +1,4 @@
-# 本地工具增强 Agent 与 Post-Training 系统
+# EvoAlign Agent——基于监督微调与强化学习的工具增强智能体系统
 
 本项目是 2026 实训 B 方向的团队项目：以本地 Qwen3.5-4B 为推理核心，打通 B1–B5 Agent 全链路、9 个 Skill、工具调用、失败反思、Plan-and-Execute、长期记忆、可视化网页，以及从工具轨迹构造数据到 LoRA SFT、mini RLVR verifier 和 DPO 的小型训练闭环。
 
