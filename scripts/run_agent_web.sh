@@ -31,6 +31,7 @@ echo "Address:  http://$HOST:$PORT"
 echo "Model:    Qwen3.5-4B + search DPO adapter"
 echo "Evidence: $PROJECT_ROOT/outputs/B1/web_chat"
 echo "History:  $PROJECT_ROOT/outputs/B1/web_chat/sessions"
+echo "Memory:   persistent cross-session recall enabled"
 echo "Stop:     Ctrl+C"
 echo
 
@@ -44,6 +45,9 @@ exec "$MODEL_PYTHON" "$PROJECT_ROOT/code/agent_web.py" \
   --system_prompt_path "$PROJECT_ROOT/prompts/acceptance_unified_agent.txt" \
   --llm_mode prompt_json \
   --toolset advanced_tools \
+  --save_memory conversation \
+  --long_term_memory \
+  --auto_recall_memory \
   --timezone "$AGENT_TIMEZONE" \
   --host "$HOST" \
   --port "$PORT"

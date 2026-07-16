@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 from b1_agent_runtime import run_agent
 from b3_tool_layer import get_tools_schema
 from b5_20236493_adapter import save_long_term_memory
-from common.io_utils import read_json, read_yaml, write_json
+from common.io_utils import read_json, read_yaml, write_json, write_text
 from common.logging_utils import now_iso
 from trace_report import generate_trace_html
 
@@ -93,6 +93,7 @@ class AgentWebState:
         self.session_memory_window = args.session_memory_window
         self.save_memory = args.save_memory
         self.long_term_memory = args.long_term_memory
+        self.auto_recall_memory = args.auto_recall_memory
         self.timezone_name = args.timezone
         self.timezone = ZoneInfo(args.timezone)
         self.chat_lock = threading.RLock()
@@ -138,6 +139,7 @@ class AgentWebState:
         directory = self._session_dir(session_id)
         directory.mkdir(parents=True, exist_ok=False)
         write_json(payload, directory / "session.json")
+        write_text(str(directory) + "\n", self.output_root / "LATEST_SESSION.txt")
         return payload
 
     def get_session(self, session_id: str) -> dict:
@@ -222,7 +224,7 @@ class AgentWebState:
                 "system_prompt_path": str(runtime_prompt),
                 "selected_memory_ids": list(session.get("selected_memory_ids", [])),
                 "use_global_memory": True,
-                "auto_recall_memory": True,
+                "auto_recall_memory": self.auto_recall_memory,
                 "memory_top_k": self.memory_top_k,
                 "toolset": self.toolset,
                 "max_turns": self.max_turns,
@@ -259,11 +261,23 @@ class AgentWebState:
                 conversation_memory_id = (result.get("saved_memory") or {}).get("memory_id")
                 selected = list(session.get("selected_memory_ids", []))
                 long_term_id = None
-                if self.long_term_memory:
-                    long_term = save_long_term_memory(
-                        str(self.memory_config), session_id, [record], str(session_dir)
-                    )
-                    long_term_id = long_term.get("memory_id")
+                memory_save_status = "disabled"
+                memory_save_error = None
+                if self.long_term_memory and answer:
+                    try:
+                        long_term = save_long_term_memory(
+                            str(self.memory_config), session_id, [record], str(session_dir)
+                        )
+                        long_term_id = long_term.get("memory_id")
+                        memory_save_status = str(long_term.get("status", "success"))
+                    except Exception as exc:
+                        # Memory persistence is auxiliary.  A write failure must not
+                        # replace an otherwise valid model answer with a turn error.
+                        memory_save_status = "error"
+                        memory_save_error = {
+                            "type": type(exc).__name__,
+                            "message": str(exc),
+                        }
                 if long_term_id:
                     selected = [
                         long_term_id,
@@ -293,12 +307,15 @@ class AgentWebState:
                     "reflection_count": len(reflections),
                     "elapsed_ms": result.get("elapsed_ms"),
                     "memory": {
+                        "cross_session_enabled": self.cross_session_memory_enabled,
                         "auto_recalled_ids": list(
                             ((result.get("selected_memory") or {}).get("auto_recall") or {}).get(
                                 "recalled_ids", []
                             )
                         ),
                         "long_term_id": long_term_id,
+                        "save_status": memory_save_status,
+                        "save_error": memory_save_error,
                     },
                     "artifacts": {
                         "trace_html": f"/artifacts/{session_id}/turns/{turn_name}/agent_trace.html",
@@ -336,8 +353,17 @@ class AgentWebState:
             "skill_count": len(self.tools_schema),
             "timezone": self.timezone_name,
             "long_term_memory": self.long_term_memory,
+            "auto_recall_memory": self.auto_recall_memory,
+            "save_memory": self.save_memory,
+            "cross_session_memory": self.cross_session_memory_enabled,
             "reflection_enabled": True,
         }
+
+    @property
+    def cross_session_memory_enabled(self) -> bool:
+        return self.auto_recall_memory and (
+            self.long_term_memory or self.save_memory != "none"
+        )
 
 
 class AgentWebHandler(BaseHTTPRequestHandler):
@@ -462,6 +488,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--save_memory", choices=["none", "conversation", "global"], default="conversation")
     parser.add_argument("--long_term_memory", action="store_true", default=True)
     parser.add_argument("--no_long_term_memory", dest="long_term_memory", action="store_false")
+    parser.add_argument("--auto_recall_memory", action="store_true", default=True)
+    parser.add_argument("--no_auto_recall_memory", dest="auto_recall_memory", action="store_false")
     parser.add_argument("--timezone", default="Asia/Shanghai")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7860)
@@ -477,6 +505,7 @@ def main() -> int:
     print(f"History: {state.sessions_root}")
     print(f"Model: {state.model_name}")
     print(f"Adapter: {state.adapter_path or '(none)'}")
+    print(f"Cross-session memory: {'enabled' if state.cross_session_memory_enabled else 'disabled'}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

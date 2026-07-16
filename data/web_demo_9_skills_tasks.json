@@ -1,0 +1,60 @@
+{
+  "title": "9 个 Skill 网页验收任务",
+  "instructions": "在同一个新会话中一次发送一条提示词，等待回答完成后再发送下一条。提示词使用普通用户表达，不需要手工填写工具参数。",
+  "tasks": [
+    {
+      "order": 1,
+      "skill": "calculator",
+      "prompt": "帮我算一下，买 3 本 28 元的书和 2 支 6 元的笔，一共要多少钱？",
+      "expected": "网页显示 calculator 工具标签，结果为 96。"
+    },
+    {
+      "order": 2,
+      "skill": "file_reader",
+      "prompt": "请读一下服务器上的 /data/shixun/zhz/agent/data/skill_demo/project_intro.txt，然后用三句话介绍这个项目。",
+      "expected": "网页显示 file_reader 工具标签，并根据指定文件内容回答。"
+    },
+    {
+      "order": 3,
+      "skill": "local_file_search",
+      "prompt": "请在服务器的 /data/shixun/zhz/agent/data/skill_demo 目录里找一找哪些文件提到了“长期记忆”，把最相关的文件和内容告诉我。",
+      "expected": "网页显示 local_file_search 工具标签，结果包含 project_intro.txt 或 memory_notes.md。"
+    },
+    {
+      "order": 4,
+      "skill": "table_analyzer",
+      "prompt": "请帮我看看 /data/shixun/zhz/agent/data/skill_demo/student_scores.csv，一共有多少名学生？再告诉我各科的平均分和最高分。",
+      "expected": "网页显示 table_analyzer 工具标签，并给出 4 名学生及各科统计。"
+    },
+    {
+      "order": 5,
+      "skill": "format_converter",
+      "prompt": "请把下面的信息整理成 JSON 文件，文件名叫 student_profile.json：\n姓名：小林\n班级：智能体一班\n任务：Agent 验收",
+      "expected": "网页显示 format_converter 工具标签，并在本轮证据目录生成 student_profile.json。"
+    },
+    {
+      "order": 6,
+      "skill": "read_and_convert",
+      "prompt": "请读取 /data/shixun/zhz/agent/data/skill_demo/project_intro.txt，并把内容整理成 Markdown 清单。",
+      "expected": "网页显示 read_and_convert 工具标签，可直接看到读取后转换的结果。"
+    },
+    {
+      "order": 7,
+      "skill": "analyze_and_convert",
+      "prompt": "请分析 /data/shixun/zhz/agent/data/skill_demo/student_scores.csv，并把分析结果整理成一份 Markdown 报告。",
+      "expected": "网页显示 analyze_and_convert 工具标签，可直接看到表格分析和格式转换结果。"
+    },
+    {
+      "order": 8,
+      "skill": "code_executor",
+      "prompt": "请运行一小段 Python，输出 1 到 10 的平方，并把运行结果告诉我。",
+      "expected": "网页显示 code_executor 工具标签，stdout 包含 1 到 100 的平方数。"
+    },
+    {
+      "order": 9,
+      "skill": "network_search",
+      "prompt": "请搜索一下 OpenAI，给我两条结果的标题和链接。",
+      "expected": "网页显示 network_search 工具标签；隔离验收服务会返回两条稳定的模拟搜索结果。"
+    }
+  ]
+}

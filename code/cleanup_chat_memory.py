@@ -36,7 +36,7 @@ def _is_runtime_chat(memory_id: str, record: dict) -> bool:
     )
 
 
-def cleanup(project_root: Path, dry_run: bool) -> dict:
+def cleanup(project_root: Path, dry_run: bool, all_generated: bool = False) -> dict:
     root = project_root.resolve()
     memory_root = (root / "memory").resolve()
     index_path = memory_root / "memory_index.json"
@@ -49,7 +49,11 @@ def cleanup(project_root: Path, dry_run: bool) -> dict:
     removed_ids: list[str] = []
     removed_paths: list[str] = []
     for memory_id, record in list(payload.items()):
-        if not isinstance(record, dict) or not _is_runtime_chat(memory_id, record):
+        if not isinstance(record, dict):
+            continue
+        memory_type = str(record.get("memory_type") or "")
+        should_remove = memory_type not in PROTECTED_MEMORY_TYPES if all_generated else _is_runtime_chat(memory_id, record)
+        if not should_remove:
             continue
         removed_ids.append(memory_id)
         relative = record.get("path")
@@ -71,13 +75,20 @@ def cleanup(project_root: Path, dry_run: bool) -> dict:
         temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         temporary.replace(index_path)
 
+    graph_path = memory_root / "memory_graph.json"
+    if all_generated and graph_path.exists():
+        removed_paths.append(str(graph_path))
+        if not dry_run:
+            graph_path.unlink()
+
     return {
         "status": "dry_run" if dry_run else "cleaned",
+        "all_generated": all_generated,
         "removed_memory_ids": removed_ids,
         "removed_paths": removed_paths,
         "preserved_memory_types": list(PROTECTED_MEMORY_TYPES),
-        "preserved_fixture_prefixes": ["mem_conversation_conv_", "mem_conversation_showcase_"],
-        "preserved_fixture_ids": list(PROTECTED_FIXTURE_IDS),
+        "preserved_fixture_prefixes": [] if all_generated else ["mem_conversation_conv_", "mem_conversation_showcase_"],
+        "preserved_fixture_ids": [] if all_generated else list(PROTECTED_FIXTURE_IDS),
     }
 
 
@@ -87,12 +98,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--project-root", default=str(Path(__file__).resolve().parents[1]))
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--all-generated",
+        action="store_true",
+        help="Remove every non-global memory document, including course/demo conversation fixtures.",
+    )
     return parser
 
 
 def main() -> int:
     args = build_parser().parse_args()
-    print(json.dumps(cleanup(Path(args.project_root), args.dry_run), ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            cleanup(Path(args.project_root), args.dry_run, args.all_generated),
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
     return 0
 
 

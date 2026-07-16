@@ -26,9 +26,13 @@ def _parse_key_value_lines(text: str) -> dict[str, str]:
     for line in (line.strip() for line in text.splitlines()):
         if not line:
             continue
-        if ":" not in line:
+        if ":" in line:
+            separator = ":"
+        elif "：" in line:
+            separator = "："
+        else:
             raise ValueError(f"expected 'key: value' line: {line}")
-        key, value = (part.strip() for part in line.split(":", 1))
+        key, value = (part.strip() for part in line.split(separator, 1))
         if not key or key in result:
             raise ValueError(f"invalid or duplicate key: {key}")
         result[key] = value

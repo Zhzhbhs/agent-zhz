@@ -385,7 +385,8 @@ async function bootstrap() {
     state.config = config;
     state.skills = skills.skills || [];
     el.skillCount.textContent = `${state.skills.length} 个 Skills`;
-    el.providerLabel.textContent = `${config.provider || "SerpApi"} · 长期记忆开启`;
+    const memoryLabel = config.cross_session_memory ? "跨对话记忆开启" : "跨对话记忆关闭";
+    el.providerLabel.textContent = `${config.provider || "SerpApi"} · ${memoryLabel}`;
     el.runtimeLabel.textContent = `${config.model} · 已连接`;
     await loadSessions(true);
   } catch (error) {

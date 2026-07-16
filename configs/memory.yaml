@@ -5,7 +5,6 @@ memory:
   long_term_memory_dir: long_term
   index_path: memory_index.json
   max_memory_chars: 6000
-  graph_path: ../memory/memory_graph.json
 
   # Automatically retrieve relevant memories from earlier sessions. Explicit
   # memory ids and global memory still have priority in the character budget.
@@ -24,9 +23,3 @@ memory:
     max_turns: 30
     max_chars_per_turn: 700
     summary_max_chars: 1200
-
-  # Optional fields used by the experimental code/b5_test.py graph/LLM memory prototype.
-  # The integrated Agent path currently uses code/b5_memory.py via code/b5_20236493_adapter.py.
-  embedding_model_name: BAAI/bge-small-zh-v1.5
-  llm_model_path: /data/shixun/models/qwen/Qwen3.5-4B
-  llm_tokenizer_path: /data/shixun/models/qwen/Qwen3.5-4B
